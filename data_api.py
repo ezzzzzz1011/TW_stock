@@ -430,7 +430,11 @@ def save_watchlist_to_cloud(username, codes_list):
 
 # ===================== 報價與配息 =====================
 def clean_code(symbol):
-    return str(symbol).strip().upper().replace(".TW", "").replace(".TWO", "")
+    """
+    去掉空白與 .TW／.TWO 後綴，統一成大寫代碼。
+    只比對結尾：原本先刪 .TW 再刪 .TWO，6488.TWO 會變成 6488O。
+    """
+    return re.sub(r"\.TWO?$", "", str(symbol).strip().upper())
 
 
 def _quote_date(raw):
@@ -1292,8 +1296,21 @@ def generate_user_calendar(portfolio_df):
     lots_map, _ = sum_lots_by_code(valid)
     codes = list(lots_map)
 
+    # 名稱優先用投資組合表格裡填的；沒填的再查報價補上
+    names = {}
+    for _, row in valid.iterrows():
+        code = clean_code(row["代碼"])
+        name = str(row.get("名稱") or "").strip()
+        if name and name.lower() != "nan" and code not in names:
+            names[code] = name
+
     with st.spinner("查詢配息資料中..."):
         div_map = fetch_many(codes, get_dividend_calendar)
+        missing = [c for c in codes if c not in names]
+        if missing:
+            for code, info in fetch_many(missing, get_stock_info).items():
+                if info and info.get("name"):
+                    names[code] = info["name"]
 
     rows = []
     for code, info in div_map.items():
@@ -1302,7 +1319,8 @@ def generate_user_calendar(portfolio_df):
         lots = lots_map.get(code, 0)
         rows.append(
             {
-                "股票名稱": code,
+                "代碼": code,
+                "名稱": names.get(code, code),
                 "預計除息日": info["ex_date"],
                 "預計發放日 (預估)": info["pay_date"],
                 "每股配息": info["amount"],

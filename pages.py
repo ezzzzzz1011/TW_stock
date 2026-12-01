@@ -296,7 +296,7 @@ def render_sidebar(page):
             for k in ("logged_in", "current_user", "portfolio", "watchlist", "data"):
                 st.session_state[k] = False if k == "logged_in" else None
             # 一併清掉殘留的元件狀態，避免下一位使用者看到上一位的資料
-            for k in ("etf_symbol_input", "portfolio_editor"):
+            for k in ("etf_symbol_input", "portfolio_editor", "pf_result", "pf_calendar"):
                 st.session_state.pop(k, None)
             st.session_state.page = "welcome"
             st.rerun()
@@ -1173,152 +1173,167 @@ def page_portfolio():
     if valid_df.empty:
         st.info("請先在上方表格輸入股票代碼與持有張數。")
     else:
-        if st.button("開始計算當前市值", type="primary", width="stretch"):
-            # 同一檔分多列輸入時張數相加，不會只算到最後一列
-            lots_map, cat_map = sum_lots_by_code(valid_df)
-            codes = list(lots_map)
+        # 同一檔分多列輸入時張數相加，不會只算到最後一列
+        lots_map, cat_map = sum_lots_by_code(valid_df)
+        # 目前持股的「指紋」：代碼、張數、戰略屬性。計算結果會記住當時的指紋，
+        # 持股改了就提示重新計算，不會把舊的數字當成新的顯示。
+        holdings_sig = tuple(
+            sorted((code, round(lots, 6), str(cat_map.get(code, ""))) for code, lots in lots_map.items())
+        )
 
+        if st.button("開始計算當前市值", type="primary", width="stretch"):
+            codes = list(lots_map)
             with st.spinner("同步市場最新價格中..."):
                 data_map = fetch_many(codes, get_safe_data_etf)
 
             results = []
-            total_market_val = 0.0
-            total_annual_div = 0.0
-
             for code, data in data_map.items():
                 if not data or not data.get("success"):
                     continue
                 shares = lots_map.get(code, 0) * 1000
-                m_val = data["price"] * shares
                 avg_annual = annualize(data["raw_divs"], data["multiplier"])
-                ann_div = avg_annual * shares
-
                 category = cat_map.get(code)
                 if pd.isna(category) or not str(category).strip():
                     category = get_asset_category(code, data["name"])
-
                 results.append(
                     {
                         "名稱": data["name"],
                         "代碼": code,
                         "張數": lots_map.get(code, 0),
                         "現價": data["price"],
-                        "持有價值": m_val,
-                        "預估年領股息": ann_div,
+                        "持有價值": data["price"] * shares,
+                        "預估年領股息": avg_annual * shares,
                         "戰略屬性": category,
                     }
                 )
-                total_market_val += m_val
-                total_annual_div += ann_div
+            # 存起來：之後動到滑桿、總成本等其他元件，畫面重跑時結果才不會消失
+            st.session_state["pf_result"] = {"sig": holdings_sig, "results": results}
 
-            if not results:
-                st.error("沒有任何一檔取得到報價，請確認代碼。")
-            else:
-                res_df = pd.DataFrame(results)
-                res_df["戰略屬性"] = pd.Categorical(
-                    res_df["戰略屬性"], categories=ASSET_CATEGORIES, ordered=True
-                )
-                res_df = res_df.sort_values(by=["戰略屬性", "持有價值"], ascending=[True, False])
+        saved = st.session_state.get("pf_result")
+        if saved and saved["sig"] != holdings_sig:
+            st.info("投資清單已變更，請重新按「開始計算當前市值」。")
+            saved = None
 
-                return_amt = total_market_val - total_cost_input
-                return_pct = (return_amt / total_cost_input * 100) if total_cost_input > 0 else 0
-                ret_color = UP_COLOR if return_amt > 0 else DOWN_COLOR if return_amt < 0 else TEXT_COLOR
-                circle_pct = min(abs(return_pct), 100)
+        if saved and not saved["results"]:
+            st.error("沒有任何一檔取得到報價，請確認代碼。")
+        elif saved:
+            res_df = pd.DataFrame(saved["results"])
+            total_market_val = float(res_df["持有價值"].sum())
+            total_annual_div = float(res_df["預估年領股息"].sum())
+            res_df["戰略屬性"] = pd.Categorical(
+                res_df["戰略屬性"], categories=ASSET_CATEGORIES, ordered=True
+            )
+            res_df = res_df.sort_values(by=["戰略屬性", "持有價值"], ascending=[True, False])
 
-                st.markdown(
-                    f"""
-                    <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-around;
-                                background-color:{SECONDARY_BG}; padding:25px; border-radius:15px;
-                                border:1px solid {BORDER_COLOR}; margin-bottom:20px;">
-                        <div style="position:relative; width:160px; height:160px; border-radius:50%;
-                                    background: conic-gradient({ret_color} {circle_pct}%, {TRACK_COLOR} 0);
-                                    display:flex; align-items:center; justify-content:center;
-                                    box-shadow:0 0 15px rgba(0,0,0,0.3);">
-                            <div style="position:absolute; width:125px; height:125px; background-color:{SECONDARY_BG};
-                                        border-radius:50%; display:flex; flex-direction:column;
-                                        align-items:center; justify-content:center;">
-                                <span style="color:{TEXT_COLOR}; opacity:0.7; font-size:16px;">股票報酬</span>
-                                <span style="color:{ret_color}; font-size:22px; font-weight:bold;">{return_pct:+.2f}%</span>
-                            </div>
-                        </div>
-                        <div style="min-width:280px; margin-top:10px;">
-                            <div style="display:flex; justify-content:space-between; border-bottom:1px solid {BORDER_COLOR};
-                                        padding-bottom:8px; margin-bottom:8px;">
-                                <span style="color:{TEXT_COLOR}; opacity:0.8; font-size:18px;">總成本：</span>
-                                <span style="color:{TEXT_COLOR}; font-size:22px; font-weight:bold;
-                                             font-family:'Consolas';">{total_cost_input:,.0f}</span>
-                            </div>
-                            <div style="display:flex; justify-content:space-between; border-bottom:1px solid {BORDER_COLOR};
-                                        padding-bottom:8px; margin-bottom:15px;">
-                                <span style="color:{TEXT_COLOR}; opacity:0.8; font-size:18px;">股票市值：</span>
-                                <span style="color:{TEXT_COLOR}; font-size:22px; font-weight:bold;
-                                             font-family:'Consolas';">{total_market_val:,.0f}</span>
-                            </div>
-                            <div style="display:flex; justify-content:space-between;">
-                                <span style="color:{TEXT_COLOR}; opacity:0.8; font-size:18px;">總報酬：</span>
-                                <span style="color:{ret_color}; font-size:26px; font-weight:bold;
-                                             font-family:'Consolas';">{return_amt:+,.0f}</span>
-                            </div>
+            # 報酬用畫面上目前輸入的總成本計算：改總成本不用重新抓報價
+            return_amt = total_market_val - total_cost_input
+            return_pct = (return_amt / total_cost_input * 100) if total_cost_input > 0 else 0
+            ret_color = UP_COLOR if return_amt > 0 else DOWN_COLOR if return_amt < 0 else TEXT_COLOR
+            circle_pct = min(abs(return_pct), 100)
+
+            st.markdown(
+                f"""
+                <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-around;
+                            background-color:{SECONDARY_BG}; padding:25px; border-radius:15px;
+                            border:1px solid {BORDER_COLOR}; margin-bottom:20px;">
+                    <div style="position:relative; width:160px; height:160px; border-radius:50%;
+                                background: conic-gradient({ret_color} {circle_pct}%, {TRACK_COLOR} 0);
+                                display:flex; align-items:center; justify-content:center;
+                                box-shadow:0 0 15px rgba(0,0,0,0.3);">
+                        <div style="position:absolute; width:125px; height:125px; background-color:{SECONDARY_BG};
+                                    border-radius:50%; display:flex; flex-direction:column;
+                                    align-items:center; justify-content:center;">
+                            <span style="color:{TEXT_COLOR}; opacity:0.7; font-size:16px;">股票報酬</span>
+                            <span style="color:{ret_color}; font-size:22px; font-weight:bold;">{return_pct:+.2f}%</span>
                         </div>
                     </div>
-                    """,
-                    unsafe_allow_html=True,
+                    <div style="min-width:280px; margin-top:10px;">
+                        <div style="display:flex; justify-content:space-between; border-bottom:1px solid {BORDER_COLOR};
+                                    padding-bottom:8px; margin-bottom:8px;">
+                            <span style="color:{TEXT_COLOR}; opacity:0.8; font-size:18px;">總成本：</span>
+                            <span style="color:{TEXT_COLOR}; font-size:22px; font-weight:bold;
+                                         font-family:'Consolas';">{total_cost_input:,.0f}</span>
+                        </div>
+                        <div style="display:flex; justify-content:space-between; border-bottom:1px solid {BORDER_COLOR};
+                                    padding-bottom:8px; margin-bottom:15px;">
+                            <span style="color:{TEXT_COLOR}; opacity:0.8; font-size:18px;">股票市值：</span>
+                            <span style="color:{TEXT_COLOR}; font-size:22px; font-weight:bold;
+                                         font-family:'Consolas';">{total_market_val:,.0f}</span>
+                        </div>
+                        <div style="display:flex; justify-content:space-between;">
+                            <span style="color:{TEXT_COLOR}; opacity:0.8; font-size:18px;">總報酬：</span>
+                            <span style="color:{ret_color}; font-size:26px; font-weight:bold;
+                                         font-family:'Consolas';">{return_amt:+,.0f}</span>
+                        </div>
+                    </div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+            m1, m2 = st.columns(2)
+            m1.metric("預估年領股息", f"${total_annual_div:,.0f}")
+            avg_yield = (total_annual_div / total_market_val * 100) if total_market_val > 0 else 0
+            m2.metric("組合平均殖利率", f"{avg_yield:.2f}%")
+
+            st.markdown("### 戰略資產佈局")
+            cat_df = res_df.groupby("戰略屬性", observed=True)["持有價值"].sum().reset_index()
+            col_pie1, col_pie2, col_table = st.columns([1, 1, 1.5])
+
+            with col_pie1:
+                fig1 = px.pie(
+                    res_df, values="持有價值", names="名稱", title="個股配置 (名稱顯示)",
+                    hole=0.3, color_discrete_sequence=px.colors.qualitative.Pastel,
                 )
+                fig1.update_layout(paper_bgcolor="rgba(0,0,0,0)", font_color=TEXT_COLOR, showlegend=False)
+                fig1.update_traces(textposition="inside", textinfo="label+percent")
+                st.plotly_chart(common.style_plotly(fig1), width="stretch", theme=None, key="portfolio_pie_individual")
 
-                m1, m2 = st.columns(2)
-                m1.metric("預估年領股息", f"${total_annual_div:,.0f}")
-                avg_yield = (total_annual_div / total_market_val * 100) if total_market_val > 0 else 0
-                m2.metric("組合平均殖利率", f"{avg_yield:.2f}%")
+            with col_pie2:
+                fig2 = px.pie(
+                    cat_df, values="持有價值", names="戰略屬性", title="戰略佔比", hole=0.4,
+                    color_discrete_sequence=["#ff4b4b", "#f1c40f", "#3498db"],
+                )
+                fig2.update_layout(
+                    paper_bgcolor="rgba(0,0,0,0)", font_color=TEXT_COLOR,
+                    legend=dict(orientation="h", y=-0.2),
+                )
+                st.plotly_chart(common.style_plotly(fig2), width="stretch", theme=None, key="portfolio_pie_category")
 
-                st.markdown("### 戰略資產佈局")
-                cat_df = res_df.groupby("戰略屬性", observed=True)["持有價值"].sum().reset_index()
-                col_pie1, col_pie2, col_table = st.columns([1, 1, 1.5])
-
-                with col_pie1:
-                    fig1 = px.pie(
-                        res_df, values="持有價值", names="名稱", title="個股配置 (名稱顯示)",
-                        hole=0.3, color_discrete_sequence=px.colors.qualitative.Pastel,
-                    )
-                    fig1.update_layout(paper_bgcolor="rgba(0,0,0,0)", font_color=TEXT_COLOR, showlegend=False)
-                    fig1.update_traces(textposition="inside", textinfo="label+percent")
-                    st.plotly_chart(common.style_plotly(fig1), width="stretch", theme=None, key="portfolio_pie_individual")
-
-                with col_pie2:
-                    fig2 = px.pie(
-                        cat_df, values="持有價值", names="戰略屬性", title="戰略佔比", hole=0.4,
-                        color_discrete_sequence=["#ff4b4b", "#f1c40f", "#3498db"],
-                    )
-                    fig2.update_layout(
-                        paper_bgcolor="rgba(0,0,0,0)", font_color=TEXT_COLOR,
-                        legend=dict(orientation="h", y=-0.2),
-                    )
-                    st.plotly_chart(common.style_plotly(fig2), width="stretch", theme=None, key="portfolio_pie_category")
-
-                with col_table:
-                    st.write("#### 詳細數據")
-                    st.dataframe(
-                        res_df.style.format(
-                            {
-                                "張數": "{:,.3f}",
-                                "現價": "{:,.2f}",
-                                "持有價值": "{:,.0f}",
-                                "預估年領股息": "{:,.0f}",
-                            }
-                        ),
-                        width="stretch",
-                        hide_index=True,
-                    )
+            with col_table:
+                st.write("#### 詳細數據")
+                st.dataframe(
+                    res_df.style.format(
+                        {
+                            "張數": "{:,.3f}",
+                            "現價": "{:,.2f}",
+                            "持有價值": "{:,.0f}",
+                            "預估年領股息": "{:,.0f}",
+                        }
+                    ),
+                    width="stretch",
+                    hide_index=True,
+                )
 
         st.divider()
         st.subheader("自動化領息排程月曆")
         horizon_days = st.slider("顯示未來幾天內的配息", 7, 120, DIV_PAY_LAG_DAYS * 2, step=7)
 
         if st.button("生成我的專屬領息月曆", width="stretch", type="primary"):
-            cal_df = generate_user_calendar(edited_df)
+            # 抓到的月曆存起來；拉滑桿只改顯示範圍，不用重新抓
+            st.session_state["pf_calendar"] = {"sig": holdings_sig, "df": generate_user_calendar(edited_df)}
 
+        saved_cal = st.session_state.get("pf_calendar")
+        if saved_cal and saved_cal["sig"] != holdings_sig:
+            st.info("投資清單已變更，請重新按「生成我的專屬領息月曆」。")
+            saved_cal = None
+
+        if saved_cal:
+            cal_df = saved_cal["df"]
             if cal_df is None or cal_df.empty:
                 st.info("目前沒有可用的配息預估資料。")
             else:
+                cal_df = cal_df.copy()
                 cal_df["_pay"] = pd.to_datetime(cal_df["預計發放日 (預估)"])
                 cutoff = pd.Timestamp(datetime.now(tw_tz).date()) + pd.Timedelta(days=horizon_days)
                 filtered = cal_df[cal_df["_pay"] <= cutoff].sort_values("_pay")

@@ -270,9 +270,43 @@ try:
     row = res[res["代碼"] == "2330"] if res is not None else pd.DataFrame()
     check("2330 分兩列（2 張 + 3 張）合計 5 張", len(row) == 1 and float(row["張數"].iloc[0]) == 5.0,
           str(row.to_dict("records")))
+    def market_result():
+        fs = [getattr(f.value, "data", f.value) for f in at.dataframe]
+        return next((f for f in fs if "持有價值" in f.columns), None)
+
+    def calendar_table():
+        fs = [getattr(f.value, "data", f.value) for f in at.dataframe]
+        return next((f for f in fs if "預估入帳金額" in f.columns), None)
+
+    at.slider[0].set_value(90)
+    at.run()
+    check("動到領息月曆的滑桿，市值結果不會消失", market_result() is not None)
+    next(n for n in at.number_input if n.label == "請輸入總成本").set_value(500_000)
+    at.run()
+    check("改總成本，市值結果照樣顯示（報酬用新的總成本計算）",
+          market_result() is not None and any("500,000" in m for m in md(at)))
     next(b for b in at.button if b.label == "生成我的專屬領息月曆").click()
     at.run()
     check("領息月曆按鈕沒有錯誤", not at.exception, errors(at))
+    check("按下領息月曆後，市值結果仍在", market_result() is not None)
+    cal_t = calendar_table()
+    check("領息月曆有「代碼」與「名稱」兩欄，名稱不是代碼",
+          cal_t is not None and {"代碼", "名稱"} <= set(cal_t.columns)
+          and (cal_t["名稱"] != cal_t["代碼"]).all(),
+          None if cal_t is None else str(list(zip(cal_t["代碼"], cal_t["名稱"]))))
+    rows_120 = None if cal_t is None else len(cal_t)
+    at.slider[0].set_value(7)
+    at.run()
+    cal_7 = calendar_table()
+    check("拉滑桿只改月曆的顯示範圍，不用重新按",
+          cal_t is not None and (cal_7 is None or len(cal_7) <= rows_120) and not at.exception,
+          f"90 天 {rows_120} 筆 → 7 天 {0 if cal_7 is None else len(cal_7)} 筆")
+    next(b for b in at.button if b.label == "登出系統").click()
+    at.run()
+    check("登出時清掉市值與月曆的暫存結果",
+          "pf_result" not in at.session_state and "pf_calendar" not in at.session_state)
+    at = new_app()
+    login(at, "amy", "0000")   # 後面的報稅測試要用登入中的畫面
     st.session_state["portfolio"] = pd.DataFrame([{"代碼": "2330", "名稱": "", "張數": 1.0, "戰略屬性": ""}])
     edited = pd.DataFrame([{"代碼": "2330", "名稱": "", "張數": 5.0, "戰略屬性": ""}])
     cal = d.generate_user_calendar(edited)
@@ -357,6 +391,9 @@ try:
           abs(row56["近12個月殖利率(%)"] - round(row56["近12個月配息"] / row56["收盤價"] * 100, 2)) < 1e-9)
     check("類型判斷：00679B 債券型、00981T 平衡型、00981D 債券型",
           d.etf_type("00679B") == "債券型" and d.etf_type("00981T") == "平衡型" and d.etf_type("00981D", "主動中信非投等債") == "債券型")
+    check("代碼後綴：6488.TWO→6488、00679B.TWO→00679B、2330.tw→2330（不會殘留 O）",
+          d.clean_code("6488.TWO") == "6488" and d.clean_code("00679B.TWO") == "00679B"
+          and d.clean_code("2330.tw") == "2330" and d.clean_code(" 0050 ") == "0050")
     check("民國日期三種寫法都能解析",
           d._roc_text_to_date("1151105") == date(2026, 11, 5)
           and d._roc_text_to_date("115年01月22日") == date(2026, 1, 22)
