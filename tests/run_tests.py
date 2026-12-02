@@ -457,6 +457,99 @@ try:
           and not at.exception, f"{at.session_state['page']} {at.session_state['etf_symbol_input']} / {first}")
 
     # ================================================================
+    section("長期投資比較：計算邏輯（用答案已知的假資料）")
+    import numpy as np
+    import backtest as bt
+
+    T = pd.Timestamp
+    adj = bt.adjust_dividends_for_splits([(T("2024-01-17"), 3.0), (T("2025-07-21"), 0.36)],
+                                         [(T("2025-06-11"), 4.0)])
+    check("分割前的配息除以分割比例（0050：3.0 → 0.75），分割後不變",
+          abs(adj[0][1] - 0.75) < 1e-9 and abs(adj[1][1] - 0.36) < 1e-9, str(adj))
+
+    days = pd.bdate_range("2013-12-20", periods=10)
+    raw = pd.Series([58.7] * 5 + [14.64] * 5, index=days)
+    fixed, fixes = bt.repair_split_gaps(raw, [(T("2025-06-11"), 4.0)])
+    check("修補分割缺口：分割換算沒做完整的舊股價會自動除以 4",
+          len(fixes) == 1 and abs(fixed.iloc[0] - 58.7 / 4) < 1e-9 and abs(fixed.iloc[-1] - 14.64) < 1e-9)
+    normal, nofix = bt.repair_split_gaps(pd.Series([10.0, 10.2, 9.9], index=days[:3]), [(T("2025-06-11"), 4.0)])
+    check("正常股價不會被誤修", not nofix and list(normal) == [10.0, 10.2, 9.9])
+
+    irr = bt.xirr([(T("2020-01-01"), -100.0), (T("2021-01-01"), 110.0)])
+    check("年化報酬（XIRR）：投入 100、一年後 110 → 10%", irr is not None and abs(irr - 0.10) < 0.002, f"{irr}")
+
+    flat = pd.Series(10.0, index=pd.bdate_range("2020-01-01", periods=80))
+    one_div = [(flat.index[10], 1.0)]
+    zero_cost = dict(fee_rate=0.0, nhi_rate=0.0211, nhi_threshold=20_000, tax_rate=0.0)
+    r1 = bt.simulate_history(flat, one_div, flat.index[0], lump=1000, reinvest=True, **zero_cost)
+    r2 = bt.simulate_history(flat, one_div, flat.index[0], lump=1000, reinvest=False, **zero_cost)
+    check("配息再投入：100 股 × 1 元 = 100 元，買回 10 股，最後 1,100 元",
+          abs(r1["final"] - 1100) < 1e-6 and r1["cash"] == 0, f"{r1['final']}")
+    check("配息領出：股數不變，100 元留在現金，最後同樣 1,100 元",
+          abs(r2["final"] - 1100) < 1e-6 and abs(r2["cash"] - 100) < 1e-6)
+    r3 = bt.simulate_history(flat, one_div, flat.index[0], lump=300_000, reinvest=True, **zero_cost)
+    check("單次配息 30,000 元達門檻，扣二代健保 2.11% = 633 元", abs(r3["nhi"] - 633) < 1e-6, f"{r3['nhi']}")
+    r4 = bt.simulate_history(flat, one_div, flat.index[0], lump=100_000, reinvest=True, **zero_cost)
+    check("單次配息 10,000 元未達門檻，不扣二代健保", r4["nhi"] == 0)
+    r5 = bt.simulate_history(flat, [], flat.index[0], monthly=1000, **zero_cost)
+    check("定期定額：每月第一個交易日投入（80 個交易日跨 4 個月 → 4,000 元）", r5["invested"] == 4000, f"{r5['invested']}")
+
+    comp = pd.DataFrame({"price_ret": [0.01] * 24, "div_yield": [0.0] * 24},
+                        index=pd.date_range("2020-01-31", periods=24, freq="30D"))
+    fut = bt.simulate_future({"A": comp, "B": comp}, 10, lump=1000, fee_rate=0.0, sims=50)
+    expect = 1000 * 1.01 ** 120
+    check("推估：每月固定 +1%，10 年後 = 1000 × 1.01^120",
+          np.allclose(fut["results"]["A"]["final"], expect), f"{fut['results']['A']['final'][0]:.2f} / {expect:.2f}")
+
+    section("長期投資比較：真實資料與畫面")
+    s50, s56 = d.fetch_longterm_series("0050"), d.fetch_longterm_series("0056")
+    check("0050、0056 都有資料，配息來自 FinMind", s50 and s56 and s50["div_source"] == "FinMind")
+    jumps = (s50["prices"] / s50["prices"].shift(1)).dropna()
+    check("0050 修補 2014 年的分割缺口後，沒有單日腰斬或翻倍",
+          bool(s50["fixes"]) and ((jumps > 0.5) & (jumps < 2.0)).all(), str(s50["fixes"]))
+    import yfinance as yf
+    start10 = s50["end"] - pd.DateOffset(years=10)
+    adj_close = yf.Ticker("0050.TW").history(period="max", auto_adjust=True)["Close"].dropna()
+    adj_close.index = pd.to_datetime(adj_close.index).tz_localize(None).normalize()
+    a = adj_close[adj_close.index >= start10]
+    p = s50["prices"][s50["prices"].index >= start10]
+    tri = bt.total_return_index(p, s50["dividends"])
+    span = (p.index[-1] - p.index[0]).days / 365.25
+    mine, yahoo = bt.annualized(tri.iloc[0], tri.iloc[-1], span), bt.annualized(a.iloc[0], a.iloc[-1], span)
+    check("0050 近 10 年含息年化報酬，與 Yahoo 還原股價相差 0.5% 以內",
+          abs(mine - yahoo) < 0.005, f"自己算 {mine:.2%} / Yahoo {yahoo:.2%}")
+
+    at = new_app()
+    login(at, "amy", "0000")
+    goto(at, "home")
+    check("工具箱有「進入長期投資比較」", "進入長期投資比較" in [b.label for b in at.button])
+    next(b for b in at.button if b.label == "進入長期投資比較").click()
+    at.run()
+    check("點進去是長期投資比較頁、沒有錯誤", at.session_state["page"] == "longterm" and not at.exception, errors(at))
+    wins = [s.value for s in at.success]
+    check("過去回測有結論（誰的資產最多）", any("最後資產最多" in w for w in wins), wins[0][:60] if wins else "")
+    check("未來推估有勝出機率", any("5,000 次模擬中" in w for w in wins))
+    tables = [getattr(f.value, "data", f.value) for f in at.dataframe]
+    check("回測表與推估表各 2 列", len(tables) == 2 and all(len(t) == 2 for t in tables),
+          str([len(t) for t in tables]))
+    at.text_input(key="lt_codes").input("0050, 0056, 006208")
+    at.run()
+    tables = [getattr(f.value, "data", f.value) for f in at.dataframe]
+    check("改成 3 檔比較，表格變 3 列，推估改顯示各自成為最高的機率",
+          not at.exception and all(len(t) == 3 for t in tables)
+          and any("各自成為資產最多的機率" in s.value for s in at.success), errors(at))
+    at.selectbox(key="lt_reinvest").select("配息領出（不再投入）")
+    at.run()
+    check("切換配息領出沒有錯誤，並說明最後資產含配息現金",
+          not at.exception and any("配息現金" in c.value for c in at.caption))
+    at.text_input(key="lt_codes").input("0050")
+    at.run()
+    check("只填 1 檔時提示至少要 2 檔", any("至少 2 檔" in i.value for i in at.info))
+    at.text_input(key="lt_codes").input("0050, 9999X")
+    at.run()
+    check("查不到的代號會顯示錯誤", any("9999X" in e.value for e in at.error) and not at.exception)
+
+    # ================================================================
     section("主題（深色／淺色）")
     import plotly.express as px
 

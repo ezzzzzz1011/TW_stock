@@ -6,14 +6,18 @@
 import base64
 import json
 import math
+import re
 from bisect import bisect_left
 from datetime import datetime
 from urllib.parse import quote_plus
 
+import numpy as np
 import pandas as pd
 import plotly.express as px
+import plotly.graph_objects as go
 import streamlit as st
 
+import backtest as bt
 import common
 from common import (
     APP_VERSION, ASSET_CATEGORIES, BASIC_INCOME_CAP, COLUMNS_ORDER,
@@ -25,7 +29,7 @@ from common import (
 )
 from data_api import (
     ETF_TYPES, EXCHANGE_NAMES, FINMIND_TOKEN, FINMIND_TOKEN_SOURCE, FINMIND_URL, FUGLE_TOKEN_SOURCE,
-    etf_yield_ranking,
+    etf_yield_ranking, fetch_longterm_series,
     MARKET_GROUPS, analyze_pe_band, annualize, authenticate, clean_code, empty_portfolio,
     fetch_index_history, fetch_institutional_flow, fetch_many,
     fetch_market_turnover, format_market_value,
@@ -264,7 +268,9 @@ def render():
 def render_sidebar(page):
     (SECONDARY_BG, TEXT_COLOR, BORDER_COLOR, TRACK_COLOR,
      UP_COLOR, DOWN_COLOR, WARN_COLOR, ACCENT_COLOR) = _colors()
-    TOOLBOX_PAGES = {"home", "stock_query", "etf_query", "pk_tool", "portfolio", "market_index", "etf_rank"}
+    TOOLBOX_PAGES = {
+        "home", "stock_query", "etf_query", "pk_tool", "portfolio", "market_index", "etf_rank", "longterm",
+    }
     with st.sidebar:
         st.write(f"👤 當前使用者: **{st.session_state.current_user}**")
 
@@ -420,6 +426,7 @@ def page_home():
         ("💼 我的資產", "個人投資組合", "進入我的資產", "portfolio"),
         ("🌐 大盤指數", "市場整體趨勢與氣氛", "進入大盤指數", "market_index"),
         ("💹 殖利率排行", "全部 ETF 殖利率排名", "進入殖利率排行", "etf_rank"),
+        ("⏳ 長期投資比較", "高股息 vs 市值型：回測與推估", "進入長期投資比較", "longterm"),
     ]
 
     # 每列 3 張卡片：6 張擠在一列會太窄
@@ -2017,6 +2024,226 @@ def page_etf_rank():
         )
 
 
+# ------------------------------------------------------------------
+# 長期投資比較（高股息 vs 市值型）
+# ------------------------------------------------------------------
+LONGTERM_COLORS = ["#4C9AFF", "#FF8B3D", "#36B37E", "#B37FEB"]
+LONGTERM_TAX = {"不計": 0.0, "5%": 0.05, "12%": 0.12, "20%": 0.20, "30%": 0.30, "40%": 0.40}
+LONGTERM_MAX_CODES = 4
+
+
+def _parse_codes(text):
+    """「0050, 0056」「0050 0056」都可以；去重、最多 4 檔。"""
+    codes = []
+    for part in re.split(r"[,\s、，]+", str(text)):
+        code = clean_code(part)
+        if code and code not in codes:
+            codes.append(code)
+    return codes[:LONGTERM_MAX_CODES]
+
+
+def _money(v):
+    return f"{v:,.0f}"
+
+
+def page_longterm():
+    (SECONDARY_BG, TEXT_COLOR, BORDER_COLOR, TRACK_COLOR,
+     UP_COLOR, DOWN_COLOR, WARN_COLOR, ACCENT_COLOR) = _colors()
+    back_button()
+    st.title("長期投資比較")
+    st.caption("比較高股息與市值型 ETF 長期下來誰的資產比較多：「過去回測」用真實歷史資料，「未來推估」用歷史報酬模擬。")
+
+    codes = _parse_codes(st.text_input(
+        "要比較的標的（用逗號分隔，最多 4 檔）", value="0050, 0056", key="lt_codes",
+        help="例如：0050, 0056, 006208, 00878。上市未滿所選年數的標的，會自動縮短比較期間。",
+    ))
+    c1, c2, c3, c4 = st.columns(4)
+    with c1:
+        lump = st.number_input("一開始單筆投入（元）", min_value=0, value=1_000_000, step=100_000, key="lt_lump")
+    with c2:
+        monthly = st.number_input("每月定期定額（元）", min_value=0, value=10_000, step=1_000, key="lt_monthly")
+    with c3:
+        reinvest_label = st.selectbox("配息怎麼處理", ["配息再投入", "配息領出（不再投入）"], key="lt_reinvest")
+    with c4:
+        tax_label = st.selectbox(
+            "股利稅負（估計）", list(LONGTERM_TAX), key="lt_tax",
+            help="依個人級距不同，這裡只是粗估：把每次配息扣掉這個比例。二代健保另外自動計算。",
+        )
+    reinvest = reinvest_label == "配息再投入"
+    tax_rate = LONGTERM_TAX[tax_label]
+
+    if len(codes) < 2:
+        st.info("請輸入至少 2 檔要比較的標的。")
+        return
+    if lump <= 0 and monthly <= 0:
+        st.info("請輸入單筆投入或每月定期定額的金額。")
+        return
+
+    with st.spinner("抓取歷史股價與配息中..."):
+        data = {code: fetch_longterm_series(code) for code in codes}
+    missing = [c for c, v in data.items() if v is None]
+    if missing:
+        st.error(f"查不到 {'、'.join(missing)} 的歷史股價，請確認代號。")
+        return
+    for code, v in data.items():
+        if v["div_source"] != "FinMind":
+            st.caption(f"※ {code} 的配息改用備用來源 {v['div_source']}。")
+
+    names = {}
+    for code in codes:
+        info = get_stock_info(code)
+        names[code] = f"{code} {info['name']}" if info and info.get("name") and info["name"] != code else code
+    colors = {code: LONGTERM_COLORS[i % len(LONGTERM_COLORS)] for i, code in enumerate(codes)}
+    common_start = max(v["start"] for v in data.values())
+    common_end = min(v["end"] for v in data.values())
+    youngest = max(codes, key=lambda c: data[c]["start"])
+    fee = FEE_RATE
+    kwargs = dict(lump=float(lump), monthly=float(monthly), reinvest=reinvest, fee_rate=fee,
+                  nhi_rate=NHI_RATE, nhi_threshold=NHI_THRESHOLD, tax_rate=tax_rate)
+
+    tab_hist, tab_future = st.tabs(["過去回測", "未來推估"])
+
+    # ---------------- 過去回測 ----------------
+    with tab_hist:
+        max_years = int((common_end - common_start).days // 365)
+        if max_years < 1:
+            st.warning(f"{names[youngest]} 上市還不滿一年，無法回測。")
+        else:
+            years = st.slider(
+                "回測年數", 1, max_years, min(10, max_years), key="lt_hist_years",
+                help=f"最多 {max_years} 年：受限於最晚上市的 {names[youngest]}（{common_start:%Y-%m-%d} 起有資料）。",
+            )
+            start = common_end - pd.DateOffset(years=years)
+            results = {}
+            for code in codes:
+                v = data[code]
+                results[code] = bt.simulate_history(v["prices"], v["dividends"], start, **kwargs)
+
+            ranked = sorted(codes, key=lambda c: results[c]["final"], reverse=True)
+            best, second = ranked[0], ranked[1]
+            gap = results[best]["final"] - results[second]["final"]
+            first_day = results[best]["start"]
+            st.success(
+                f"從 {first_day:%Y-%m-%d} 到 {common_end:%Y-%m-%d}（{years} 年），"
+                f"**{names[best]}** 最後資產最多：{_money(results[best]['final'])} 元，"
+                f"比第二名 {names[second]} 多 {_money(gap)} 元"
+                f"（多 {gap / results[second]['final']:.1%}）。"
+            )
+
+            fig = go.Figure()
+            for code in codes:
+                daily = results[code]["daily"]
+                fig.add_trace(go.Scatter(x=daily.index, y=daily["value"], name=names[code],
+                                         line=dict(color=colors[code], width=2)))
+            invested = results[codes[0]]["daily"]["invested"]
+            fig.add_trace(go.Scatter(x=invested.index, y=invested, name="累計投入本金",
+                                     line=dict(color=TEXT_COLOR, width=1, dash="dot")))
+            fig.update_layout(height=420, yaxis_title="總資產（元）", xaxis_title="",
+                              legend=dict(orientation="h", y=-0.15), hovermode="x unified")
+            st.plotly_chart(common.style_plotly(fig), width="stretch", theme=None, key="lt_hist_chart")
+
+            rows = []
+            for code in codes:
+                r = results[code]
+                v = data[code]
+                p = v["prices"][v["prices"].index >= r["start"]]
+                tri = bt.total_return_index(p, v["dividends"])
+                span = (r["end"] - r["start"]).days / 365.25
+                rows.append({
+                    "標的": names[code],
+                    "投入本金": _money(r["invested"]),
+                    "最後資產": _money(r["final"]),
+                    "總報酬率": f"{r['final'] / r['invested'] - 1:+.1%}" if r["invested"] else "－",
+                    "年化報酬（你的投入方式）": f"{r['irr']:.2%}" if r["irr"] is not None else "－",
+                    "含息年化報酬（標的本身）": f"{bt.annualized(tri.iloc[0], tri.iloc[-1], span):.2%}",
+                    "實領配息合計": _money(r["net_dividends"]),
+                    "二代健保扣款": _money(r["nhi"]),
+                    "含息最大跌幅": f"{bt.max_drawdown(tri):.1%}",
+                })
+            st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+            if not reinvest:
+                st.caption("※ 配息領出時，「最後資產」包含累積領出的配息現金（沒有再投入、也不計利息）。")
+            st.caption(
+                "※ 「年化報酬（你的投入方式）」考慮每筆錢投入的時間；「含息年化報酬」是標的本身的表現，"
+                "不受投入方式影響。配息以除息後 28 天入帳、當天收盤價買進計算；可買零股。"
+            )
+
+    # ---------------- 未來推估 ----------------
+    with tab_future:
+        future_years = st.slider("推估年數", 5, 30, 10, key="lt_future_years")
+        comps = {code: bt.monthly_components(data[code]["prices"], data[code]["dividends"]) for code in codes}
+        sim = bt.simulate_future(comps, future_years, sims=5000, **kwargs)
+        if sim is None:
+            st.warning("這幾檔沒有共同的歷史期間，無法推估。")
+        else:
+            months, (p0, p1) = sim["months"], sim["period"]
+            st.caption(
+                f"以 {p0:%Y-%m} ~ {p1:%Y-%m} 共 {months} 個月的歷史報酬（含配息）隨機抽樣，模擬 5,000 種可能的未來。"
+                f"所有標的每次都抽同一批月份，保留它們同漲同跌的關係。"
+            )
+            if months < 60:
+                st.warning(
+                    f"共同歷史只有 {months} 個月（受限於 {names[youngest]}），樣本太少，推估結果參考性較低。"
+                )
+
+            if len(codes) == 2:
+                a, b = codes
+                leader = a if sim["win"][a] >= sim["win"][b] else b
+                other = b if leader == a else a
+                st.success(
+                    f"5,000 次模擬中，有 **{sim['win'][leader]:.0%}** 的情況是 **{names[leader]}** "
+                    f"{future_years} 年後的資產比 {names[other]} 多。"
+                )
+            else:
+                order = sorted(codes, key=lambda c: sim["win"][c], reverse=True)
+                st.success(
+                    "5,000 次模擬中，各自成為資產最多的機率："
+                    + "、".join(f"**{names[c]} {sim['win'][c]:.0%}**" for c in order)
+                )
+
+            rows = []
+            for code in codes:
+                final = sim["results"][code]["final"]
+                q10, q50, q90 = np.percentile(final, [10, 50, 90])
+                rows.append({
+                    "標的": names[code],
+                    "投入本金": _money(sim["invested_total"]),
+                    "悲觀（後 10%）": _money(q10),
+                    "一般（中位數）": _money(q50),
+                    "樂觀（前 10%）": _money(q90),
+                    "賠錢的機率": f"{np.mean(final < sim['invested_total']):.0%}",
+                })
+            st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+
+            fig = go.Figure()
+            x = list(range(1, future_years * 12 + 1))
+            x_years = [m / 12 for m in x]
+            for code in codes:
+                paths = sim["results"][code]["paths"]
+                color = colors[code]
+                fig.add_trace(go.Scatter(x=x_years, y=paths[90], line=dict(width=0), showlegend=False,
+                                         hoverinfo="skip"))
+                fig.add_trace(go.Scatter(x=x_years, y=paths[10], fill="tonexty", line=dict(width=0),
+                                         fillcolor=_hex_to_rgba(color, 0.15), showlegend=False, hoverinfo="skip"))
+                fig.add_trace(go.Scatter(x=x_years, y=paths[50], name=f"{names[code]}（中位數）",
+                                         line=dict(color=color, width=2)))
+            fig.update_layout(height=420, xaxis_title="第幾年", yaxis_title="總資產（元）",
+                              legend=dict(orientation="h", y=-0.15, traceorder="normal"),
+                              hovermode="x unified")
+            st.plotly_chart(common.style_plotly(fig), width="stretch", theme=None, key="lt_future_chart")
+            st.caption("※ 線條為中位數，色帶為悲觀（後 10%）到樂觀（前 10%）的範圍。")
+            st.warning(
+                "推估是用「過去的報酬」重新組合出來的可能情境，前提是未來的市場跟過去差不多，"
+                "並不是預測，也不保證未來的結果。"
+            )
+
+
+def _hex_to_rgba(hex_color, alpha):
+    h = hex_color.lstrip("#")
+    r, g, b = (int(h[i:i + 2], 16) for i in (0, 2, 4))
+    return f"rgba({r},{g},{b},{alpha})"
+
+
 def page_not_found():
     (SECONDARY_BG, TEXT_COLOR, BORDER_COLOR, TRACK_COLOR,
      UP_COLOR, DOWN_COLOR, WARN_COLOR, ACCENT_COLOR) = _colors()
@@ -2036,5 +2263,6 @@ PAGES = {
     "portfolio": page_portfolio,
     "market_index": page_market_index,
     "etf_rank": page_etf_rank,
+    "longterm": page_longterm,
     "tax_calc": page_tax_calc,
 }

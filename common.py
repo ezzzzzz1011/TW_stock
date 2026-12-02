@@ -23,7 +23,7 @@ def setup_page():
 tw_tz = pytz.timezone("Asia/Taipei")
 
 # 版本標記：顯示在側邊欄「資料來源診斷」裡，用來確認雲端跑的是哪一版程式
-APP_VERSION = "2026-12-01 / bugfix-v36"
+APP_VERSION = "2026-12-02 / longterm-v37"
 
 FEE_RATE = 0.001425          # 券商手續費率
 NHI_RATE = 0.0211            # 二代健保補充保費費率
@@ -388,7 +388,8 @@ def inject_css(hide_stale=False):
             color: {TEXT_COLOR} !important;
             -webkit-text-fill-color: {TEXT_COLOR} !important;
         }}
-        [data-testid="stSelectbox"] svg {{
+        /* 只改下拉框裡的箭頭；不能寫成 stSelectbox svg，否則標籤旁的「?」說明圖示會被填成實心圓 */
+        [data-testid="stSelectbox"] [data-baseweb="select"] svg {{
             fill: {TEXT_COLOR} !important;
             color: {TEXT_COLOR} !important;
         }}
