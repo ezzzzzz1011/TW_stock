@@ -299,8 +299,13 @@ def render_sidebar(page):
             for k in ("logged_in", "current_user", "portfolio", "watchlist", "data"):
                 st.session_state[k] = False if k == "logged_in" else None
             # 一併清掉殘留的元件狀態，避免下一位使用者看到上一位的資料
-            for k in ("etf_symbol_input", "portfolio_editor", "pf_result", "pf_calendar"):
+            for k in ("etf_symbol_input", "portfolio_editor", "pf_result", "pf_calendar",
+                      "goal_base", "goal_load_msg"):
                 st.session_state.pop(k, None)
+            # 存股目標的持股表格換新 key，下一位使用者看到的是預設內容，不是上一位帶入的持股
+            for k in [k for k in st.session_state if str(k).startswith("goal_holdings_")]:
+                st.session_state.pop(k, None)
+            st.session_state.goal_editor_ver = st.session_state.get("goal_editor_ver", 0) + 1
             st.session_state.page = "welcome"
             st.rerun()
 
@@ -2087,15 +2092,46 @@ def _goal_holdings_codes(df):
     return shares
 
 
+def _goal_load_portfolio():
+    """
+    把「我的資產」的持股換成 (代碼, 張數) 表格；同一檔多列會加總。沒有持股回傳 None。
+    用畫面上目前的清單（登入時已從雲端載入，包含在「我的資產」頁的最新修改）。
+    """
+    df = st.session_state.get("portfolio")
+    if df is None:
+        df = load_portfolio_from_cloud(st.session_state.current_user)
+    holdings = _goal_holdings_codes(df)
+    if not holdings:
+        return None
+    return pd.DataFrame({"代碼": list(holdings), "張數": [s / 1000 for s in holdings.values()]})
+
+
 def _goal_from_holdings():
-    st.caption("在表格裡填代碼和張數，表格下方的 ＋ 可以新增一列。零股用小數，例如 1.5 張 = 1,500 股。")
+    c_tip, c_load = st.columns([3, 1])
+    with c_tip:
+        st.caption("在表格裡填代碼和張數，表格下方的 ＋ 可以新增一列。零股用小數，例如 1.5 張 = 1,500 股。")
+    with c_load:
+        if st.button("📥 帶入我的資產", width="stretch", key="goal_load_portfolio"):
+            loaded = _goal_load_portfolio()
+            if loaded is None:
+                st.session_state.goal_load_msg = ("warning", "「我的資產」裡還沒有持股，請先到「我的資產」填寫並儲存。")
+            else:
+                st.session_state.goal_base = loaded
+                # 換一個 key，表格才會丟掉之前的編輯、改用帶入的內容
+                st.session_state.goal_editor_ver = st.session_state.get("goal_editor_ver", 0) + 1
+                st.session_state.goal_load_msg = ("success", f"已帶入我的資產，共 {len(loaded)} 檔。")
+    msg = st.session_state.pop("goal_load_msg", None)
+    if msg:
+        (st.success if msg[0] == "success" else st.warning)(msg[1])
+
     edited = st.data_editor(
-        GOAL_DEFAULT_HOLDINGS,
+        st.session_state.get("goal_base", GOAL_DEFAULT_HOLDINGS),
         column_config={
             "代碼": st.column_config.TextColumn("代碼", help="股票或 ETF 代碼，例如 2330、0056"),
             "張數": st.column_config.NumberColumn("張數", min_value=0.0, step=0.001, format="%.3f"),
         },
-        num_rows="dynamic", hide_index=True, width="stretch", key="goal_holdings",
+        num_rows="dynamic", hide_index=True, width="stretch",
+        key=f"goal_holdings_{st.session_state.get('goal_editor_ver', 0)}",
     )
     holdings = _goal_holdings_codes(edited)
     if not holdings:

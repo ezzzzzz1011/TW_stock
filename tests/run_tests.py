@@ -514,6 +514,27 @@ try:
     check("結論的每月合計 = 表格加總", any(f"{total:,.0f}" in s.value and "每月平均約可領" in s.value
                                            for s in at.success), f"{total:,.0f}")
 
+    next(b for b in at.button if b.label == "📥 帶入我的資產").click()
+    at.run()
+    t = goal_table()
+    check("帶入我的資產：0050 1 張、2330 兩列合併成 5 張",
+          list(t["標的"].str.split().str[0]) == ["0050", "2330"] and list(t["持有"]) == ["1 張", "5 張"]
+          and any("已帶入我的資產，共 2 檔" in s.value for s in at.success) and not at.exception,
+          f"{list(t['標的'])} {list(t['持有'])} {errors(at)}")
+    at.run()
+    check("帶入後再操作，表格維持帶入的內容", list(goal_table()["持有"]) == ["1 張", "5 張"])
+    next(b for b in at.button if b.label == "登出系統").click()
+    at.run()
+    login(at, "bob", "secret1")
+    goto(at, "dividend_goal")
+    t = goal_table()
+    check("登出換人後，表格回到預設（看不到上一位的持股）",
+          list(t["標的"].str.split().str[0]) == ["0056", "00878"], str(list(t["標的"])))
+    next(b for b in at.button if b.label == "📥 帶入我的資產").click()
+    at.run()
+    check("沒有持股的帳號：提示先去「我的資產」填寫",
+          any("還沒有持股" in w.value for w in at.warning) and not at.exception, errors(at))
+
     at.radio(key="goal_mode").set_value(gm[1])
     at.run()
     t = goal_table()
