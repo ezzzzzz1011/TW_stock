@@ -2028,8 +2028,11 @@ def page_etf_rank():
 # 長期投資比較（高股息 vs 市值型）
 # ------------------------------------------------------------------
 LONGTERM_COLORS = ["#4C9AFF", "#FF8B3D", "#36B37E", "#B37FEB"]
-LONGTERM_TAX = {"不計": 0.0, "5%": 0.05, "12%": 0.12, "20%": 0.20, "30%": 0.30, "40%": 0.40}
+# 綜合所得稅級距：程式會每年自動比較「合併計稅（抵減 8.5%，上限 8 萬）」與「28% 分開計稅」，取較省的
+LONGTERM_TAX = {"不計稅": None, "5%": 0.05, "12%": 0.12, "20%": 0.20, "30%": 0.30, "40%": 0.40}
 LONGTERM_MAX_CODES = 4
+ETF_SELL_TAX = 0.001      # 賣出 ETF 的證券交易稅
+STOCK_SELL_TAX = 0.003    # 賣出股票的證券交易稅
 
 
 def _parse_codes(text):
@@ -2066,11 +2069,13 @@ def page_longterm():
         reinvest_label = st.selectbox("配息怎麼處理", ["配息再投入", "配息領出（不再投入）"], key="lt_reinvest")
     with c4:
         tax_label = st.selectbox(
-            "股利稅負（估計）", list(LONGTERM_TAX), key="lt_tax",
-            help="依個人級距不同，這裡只是粗估：把每次配息扣掉這個比例。二代健保另外自動計算。",
+            "綜合所得稅級距（算股利稅）", list(LONGTERM_TAX), key="lt_tax",
+            help="選你的所得稅級距。系統每年自動比較「合併計稅（可抵減 8.5%，每戶上限 8 萬）」"
+                 "與「28% 分開計稅」，取較省的；低級距通常會退稅。稅在隔年 5 月結算。"
+                 "只有配息中的股利所得（54C）要課稅，比例可在下方「進階設定」調整。",
         )
     reinvest = reinvest_label == "配息再投入"
-    tax_rate = LONGTERM_TAX[tax_label]
+    tax_bracket = LONGTERM_TAX[tax_label]
 
     if len(codes) < 2:
         st.info("請輸入至少 2 檔要比較的標的。")
@@ -2097,9 +2102,26 @@ def page_longterm():
     common_start = max(v["start"] for v in data.values())
     common_end = min(v["end"] for v in data.values())
     youngest = max(codes, key=lambda c: data[c]["start"])
-    fee = FEE_RATE
-    kwargs = dict(lump=float(lump), monthly=float(monthly), reinvest=reinvest, fee_rate=fee,
-                  nhi_rate=NHI_RATE, nhi_threshold=NHI_THRESHOLD, tax_rate=tax_rate)
+    with st.expander("進階設定：配息中屬於股利所得（54C）的比例"):
+        st.caption(
+            "ETF 的配息可能包含股利所得（54C）、收益平準金、資本利得等。只有 54C 要繳所得稅、"
+            "扣二代健保（單次 54C 達 2 萬才扣），其他部分都不用。各檔每次配息的組成不同，"
+            "可在投信的配息公告查到；不確定就維持 100%（最保守，稅與健保會算得最多）。個股的現金股利一律是 54C。"
+        )
+        ratio_cols = st.columns(len(codes))
+        div54_ratio = {}
+        for col, code in zip(ratio_cols, codes):
+            with col:
+                pct = st.number_input(f"{names[code]} 的 54C 比例（%）", min_value=0, max_value=100,
+                                      value=100, step=5, key=f"lt_54c_{code}")
+            div54_ratio[code] = pct / 100
+    # 期末全部賣出的成本：手續費＋證交稅（ETF 0.1%、股票 0.3%）
+    sell_cost = {
+        code: FEE_RATE + (ETF_SELL_TAX if code.startswith("00") else STOCK_SELL_TAX) for code in codes
+    }
+    kwargs = dict(lump=float(lump), monthly=float(monthly), reinvest=reinvest, fee_rate=FEE_RATE,
+                  nhi_rate=NHI_RATE, nhi_threshold=NHI_THRESHOLD, tax_bracket=tax_bracket,
+                  credit_rate=DIV_CREDIT_RATE, credit_cap=DIV_CREDIT_CAP, separate_rate=DIV_SEPARATE_RATE)
 
     tab_hist, tab_future = st.tabs(["過去回測", "未來推估"])
 
@@ -2117,17 +2139,21 @@ def page_longterm():
             results = {}
             for code in codes:
                 v = data[code]
-                results[code] = bt.simulate_history(v["prices"], v["dividends"], start, **kwargs)
+                results[code] = bt.simulate_history(
+                    v["prices"], v["dividends"], start,
+                    div54_ratio=div54_ratio[code], sell_cost_rate=sell_cost[code], **kwargs,
+                )
 
-            ranked = sorted(codes, key=lambda c: results[c]["final"], reverse=True)
+            # 用「全部賣出後實拿」比勝負：這才是最後真正拿到手的錢
+            ranked = sorted(codes, key=lambda c: results[c]["final_after_sell"], reverse=True)
             best, second = ranked[0], ranked[1]
-            gap = results[best]["final"] - results[second]["final"]
+            gap = results[best]["final_after_sell"] - results[second]["final_after_sell"]
             first_day = results[best]["start"]
             st.success(
                 f"從 {first_day:%Y-%m-%d} 到 {common_end:%Y-%m-%d}（{years} 年），"
-                f"**{names[best]}** 最後資產最多：{_money(results[best]['final'])} 元，"
+                f"**{names[best]}** 最後資產最多：全部賣出後實拿 {_money(results[best]['final_after_sell'])} 元，"
                 f"比第二名 {names[second]} 多 {_money(gap)} 元"
-                f"（多 {gap / results[second]['final']:.1%}）。"
+                f"（多 {gap / results[second]['final_after_sell']:.1%}）。"
             )
 
             fig = go.Figure()
@@ -2153,11 +2179,13 @@ def page_longterm():
                     "標的": names[code],
                     "投入本金": _money(r["invested"]),
                     "最後資產": _money(r["final"]),
-                    "總報酬率": f"{r['final'] / r['invested'] - 1:+.1%}" if r["invested"] else "－",
+                    "全部賣出後實拿": _money(r["final_after_sell"]),
+                    "總報酬率": f"{r['final_after_sell'] / r['invested'] - 1:+.1%}" if r["invested"] else "－",
                     "年化報酬（你的投入方式）": f"{r['irr']:.2%}" if r["irr"] is not None else "－",
                     "含息年化報酬（標的本身）": f"{bt.annualized(tri.iloc[0], tri.iloc[-1], span):.2%}",
                     "實領配息合計": _money(r["net_dividends"]),
                     "二代健保扣款": _money(r["nhi"]),
+                    "股利所得稅": _money(r["tax"]) if r["tax"] >= 0 else f"退 {_money(-r['tax'])}",
                     "含息最大跌幅": f"{bt.max_drawdown(tri):.1%}",
                 })
             st.dataframe(
@@ -2165,15 +2193,20 @@ def page_longterm():
                 column_config={
                     "投入本金": st.column_config.TextColumn(help="這段期間總共投入的錢（單筆＋每月定期定額）。"),
                     "最後資產": st.column_config.TextColumn(
-                        help="期末持股市值，加上已除息但還沒入帳的配息；選擇配息領出時，也包含領出的現金。"),
-                    "總報酬率": st.column_config.TextColumn(help="（最後資產 ÷ 投入本金）− 1。"),
+                        help="期末持股市值，加上已除息但還沒入帳的配息、扣掉還沒結算的股利稅；選擇配息領出時，也包含領出的現金。"),
+                    "全部賣出後實拿": st.column_config.TextColumn(
+                        help="假設最後一天全部賣出：扣掉賣出手續費與證交稅（ETF 0.1%、股票 0.3%）後，實際拿到的錢。勝負用這個比較。"),
+                    "總報酬率": st.column_config.TextColumn(help="（全部賣出後實拿 ÷ 投入本金）− 1。"),
                     "年化報酬（你的投入方式）": st.column_config.TextColumn(
-                        help="把報酬換算成「平均每年賺幾 %」，並考慮每筆錢投入的時間（越晚投入的錢，滾的時間越短）。"),
+                        help="用「全部賣出後實拿」換算成平均每年賺幾 %，並考慮每筆錢投入的時間（越晚投入的錢，滾的時間越短）。"),
                     "含息年化報酬（標的本身）": st.column_config.TextColumn(
                         help="這檔標的本身的表現：股價漲跌加上配息再投入，平均每年幾 %。不受你怎麼投入影響，適合直接比較標的。"),
-                    "實領配息合計": st.column_config.TextColumn(help="這段期間領到的配息，已扣二代健保與你設定的股利稅負。"),
+                    "實領配息合計": st.column_config.TextColumn(help="這段期間領到的配息，已扣二代健保（股利所得稅另列）。"),
                     "二代健保扣款": st.column_config.TextColumn(
-                        help="單次配息達 2 萬元，就會被扣 2.11% 補充保費。高股息配得多，通常扣得也多。"),
+                        help="單次配息中的股利所得（54C）達 2 萬元，就扣 54C 的 2.11%。收益平準金、資本利得不扣。"),
+                    "股利所得稅": st.column_config.TextColumn(
+                        help="依你選的級距，每年自動選合併計稅（抵減 8.5%，上限 8 萬）或 28% 分開計稅中較省的；"
+                             "「退」代表抵減後反而退稅。只對 54C 課稅，隔年 5 月結算。"),
                     "含息最大跌幅": st.column_config.TextColumn(
                         help="這段期間從最高點跌到最低點，最多跌了幾 %。數字越接近 0，過程越平穩；可以想成「最慘的時候會看到多少帳面虧損」。"),
                 },
@@ -2182,22 +2215,38 @@ def page_longterm():
                 st.caption("※ 配息領出時，「最後資產」包含累積領出的配息現金（沒有再投入、也不計利息）。")
             st.caption(
                 "※ 「年化報酬（你的投入方式）」考慮每筆錢投入的時間；「含息年化報酬」是標的本身的表現，"
-                "不受投入方式影響。配息以除息後 28 天入帳、當天收盤價買進計算；可買零股。"
+                "不受投入方式影響。除息日當天才買的股數領不到該次配息；配息以除息後 28 天入帳、當天收盤價買進計算；"
+                "可買零股；股利所得稅在隔年 5 月結算，從資產中扣除或退回。"
             )
 
     # ---------------- 未來推估 ----------------
     with tab_future:
         future_years = st.slider("推估年數", 5, 30, 10, key="lt_future_years")
+        f1, f2 = st.columns([2, 1])
+        with f1:
+            real_terms = st.checkbox(
+                "金額換算成今天的購買力（扣除通膨）", value=False, key="lt_real",
+                help="例如每年通膨 2%，30 年後的 1,000 萬，購買力大約只等於今天的 550 萬。",
+            )
+        with f2:
+            inflation = st.number_input("每年通膨率（%）", min_value=0.0, max_value=10.0, value=2.0, step=0.5,
+                                        key="lt_inflation", disabled=not real_terms) / 100
         comps = {code: bt.monthly_components(data[code]["prices"], data[code]["dividends"]) for code in codes}
-        sim = bt.simulate_future(comps, future_years, sims=5000, **kwargs)
+        sim = bt.simulate_future(comps, future_years, sims=5000, div54_ratio=div54_ratio,
+                                 sell_cost_rate=sell_cost, **kwargs)
         if sim is None:
             st.warning("這幾檔沒有共同的歷史期間，無法推估。")
         else:
             months, (p0, p1) = sim["months"], sim["period"]
             st.caption(
-                f"以 {p0:%Y-%m} ~ {p1:%Y-%m} 共 {months} 個月的歷史報酬（含配息）隨機抽樣，模擬 5,000 種可能的未來。"
-                f"所有標的每次都抽同一批月份，保留它們同漲同跌的關係。"
+                f"以 {p0:%Y-%m} ~ {p1:%Y-%m} 共 {months} 個月的歷史報酬（含配息）抽樣，模擬 5,000 種可能的未來。"
+                f"每次抽「連續 12 個月」，保留連續上漲或下跌的走勢；所有標的每次都抽同一段月份，保留它們同漲同跌的關係。"
             )
+            if p0 >= pd.Timestamp("2009-01-01"):
+                st.info(
+                    f"歷史資料從 {p0:%Y-%m} 開始，**不包含 2008 年金融海嘯**這類大空頭；"
+                    f"這段期間台股整體偏多頭，推估結果可能偏樂觀，悲觀情境也可能不夠悲觀。"
+                )
             if months < 60:
                 st.warning(
                     f"共同歷史只有 {months} 個月（受限於 {names[youngest]}），樣本太少，推估結果參考性較低。"
@@ -2226,11 +2275,15 @@ def page_longterm():
                 )
 
             invested_total = sim["invested_total"]
+            # 換算成今天的購買力：期末金額除以 (1 + 通膨率)^年數
+            deflate = (1 + inflation) ** future_years if real_terms else 1.0
+            unit = "（換算成今天的錢）" if real_terms else ""
             rows, stats = [], {}
             for code in codes:
-                final = sim["results"][code]["final"]
-                q10, q50, q90 = np.percentile(final, [10, 50, 90])
+                final = sim["results"][code]["final_after_sell"]
+                # 賠錢機率用名目金額比較：拿回來的錢比投入的少，就是賠錢
                 lose = float(np.mean(final < invested_total))
+                q10, q50, q90 = np.percentile(final, [10, 50, 90]) / deflate
                 stats[code] = (q10, q50, q90, lose)
                 rows.append({
                     "標的": names[code],
@@ -2244,13 +2297,14 @@ def page_longterm():
                 pd.DataFrame(rows), hide_index=True, width="stretch",
                 column_config={
                     "悲觀（後 10%）": st.column_config.TextColumn(
-                        help="運氣比較差的情況：5,000 次裡只有 10% 比這個更差，90% 都比這個好。不是最差的情況。"),
+                        help="運氣比較差的情況：5,000 次裡只有 10% 比這個更差，90% 都比這個好。不是最差的情況。"
+                             "金額為全部賣出後實拿（已扣二代健保、股利稅、賣出手續費與證交稅）。"),
                     "一般（中位數）": st.column_config.TextColumn(
                         help="最有代表性的結果：一半的情況比這個好、一半比這個差。不是平均值（平均會被少數特別好的結果拉高）。"),
                     "樂觀（前 10%）": st.column_config.TextColumn(
                         help="運氣比較好的情況：5,000 次裡只有 10% 比這個更好。"),
                     "賠錢的機率": st.column_config.TextColumn(
-                        help="5,000 次裡，最後資產低於投入本金的比例。"),
+                        help="5,000 次裡，全部賣出後實拿低於投入本金的比例（用實際金額比較，不扣通膨）。"),
                 },
             )
 
@@ -2259,7 +2313,7 @@ def page_longterm():
             q10, q50, q90, lose = stats[ex]
             st.info(
                 f"**怎麼看這張表？** 把 5,000 次模擬的結果從低排到高，取其中三個位置。"
-                f"以 **{names[ex]}** 為例，{future_years} 年後：\n\n"
+                f"以 **{names[ex]}** 為例，{future_years} 年後全部賣出後實拿{unit}：\n\n"
                 f"- **悲觀** {_money(q10)} 元：有 90% 的情況會比這個多，只有 10% 比這個少。\n"
                 f"- **一般** {_money(q50)} 元：剛好排在正中間，一半比較多、一半比較少。\n"
                 f"- **樂觀** {_money(q90)} 元：只有 10% 的情況會比這個多。\n\n"
@@ -2289,8 +2343,9 @@ def page_longterm():
             fig = go.Figure()
             x = list(range(1, future_years * 12 + 1))
             x_years = [m / 12 for m in x]
+            month_deflate = np.array([(1 + inflation) ** (m / 12) if real_terms else 1.0 for m in x])
             for code in codes:
-                paths = sim["results"][code]["paths"]
+                paths = {k: v / month_deflate for k, v in sim["results"][code]["paths"].items()}
                 color = colors[code]
                 fig.add_trace(go.Scatter(x=x_years, y=paths[90], line=dict(width=0), showlegend=False,
                                          hoverinfo="skip"))
@@ -2298,7 +2353,7 @@ def page_longterm():
                                          fillcolor=_hex_to_rgba(color, 0.15), showlegend=False, hoverinfo="skip"))
                 fig.add_trace(go.Scatter(x=x_years, y=paths[50], name=f"{names[code]}（中位數）",
                                          line=dict(color=color, width=2)))
-            fig.update_layout(height=420, xaxis_title="第幾年", yaxis_title="總資產（元）",
+            fig.update_layout(height=420, xaxis_title="第幾年", yaxis_title=f"總資產（元）{unit}",
                               legend=dict(orientation="h", y=-0.15, traceorder="normal"),
                               hovermode="x unified")
             st.plotly_chart(common.style_plotly(fig), width="stretch", theme=None, key="lt_future_chart")

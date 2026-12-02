@@ -480,7 +480,7 @@ try:
 
     flat = pd.Series(10.0, index=pd.bdate_range("2020-01-01", periods=80))
     one_div = [(flat.index[10], 1.0)]
-    zero_cost = dict(fee_rate=0.0, nhi_rate=0.0211, nhi_threshold=20_000, tax_rate=0.0)
+    zero_cost = dict(fee_rate=0.0, nhi_rate=0.0211, nhi_threshold=20_000)
     r1 = bt.simulate_history(flat, one_div, flat.index[0], lump=1000, reinvest=True, **zero_cost)
     r2 = bt.simulate_history(flat, one_div, flat.index[0], lump=1000, reinvest=False, **zero_cost)
     check("配息再投入：100 股 × 1 元 = 100 元，買回 10 股，最後 1,100 元",
@@ -493,6 +493,69 @@ try:
     check("單次配息 10,000 元未達門檻，不扣二代健保", r4["nhi"] == 0)
     r5 = bt.simulate_history(flat, [], flat.index[0], monthly=1000, **zero_cost)
     check("定期定額：每月第一個交易日投入（80 個交易日跨 4 個月 → 4,000 元）", r5["invested"] == 4000, f"{r5['invested']}")
+
+    # ---- 回測起始日以前、股價資料以後的配息都不能算進來 ----
+    early = [(T("2015-07-01"), 5.0), (T("2016-07-01"), 5.0), (flat.index[10], 1.0), (T("2030-01-01"), 9.0)]
+    r_early = bt.simulate_history(flat, early, flat.index[0], lump=1000, reinvest=True, **zero_cost)
+    check("起始日以前、資料範圍以後的配息不算（只領到期間內的 1 元）",
+          abs(r_early["gross_dividends"] - 100) < 1e-6 and abs(r_early["final"] - 1100) < 1e-6,
+          f"配息 {r_early['gross_dividends']}／最後 {r_early['final']}")
+    # 每月配息率 ＝ 當月配息 ÷ 上個月底股價，第一個月沒有「上個月底」，所以期間內的配息放在第二個月
+    early_m = [(T("2015-07-01"), 5.0), (flat.index[30], 1.0), (T("2030-01-01"), 9.0)]
+    mc = bt.monthly_components(flat, early_m)
+    check("推估的每月配息率也不含範圍外的配息（只有 1 元 ÷ 10 元 = 10%）",
+          abs(mc["div_yield"].sum() - 0.1) < 1e-9, f"{mc['div_yield'].sum()}")
+
+    # ---- 股利所得稅：合併計稅（抵減 8.5%，上限 8 萬）與 28% 分開計稅取較省的 ----
+    check("級距 5%、股利 10 萬：合併計稅 5,000 − 8,500 = 退 3,500",
+          abs(bt.dividend_tax(100_000, 0.05) - (-3_500)) < 1e-6, f"{bt.dividend_tax(100_000, 0.05)}")
+    check("級距 12%、股利 10 萬：淨稅 3,500（不是 12,000）",
+          abs(bt.dividend_tax(100_000, 0.12) - 3_500) < 1e-6)
+    check("級距 40%、股利 10 萬：合併 31,500 比分開 28,000 貴，改用分開計稅 28,000",
+          abs(bt.dividend_tax(100_000, 0.40) - 28_000) < 1e-6)
+    check("股利 200 萬、級距 20%：抵減只到上限 8 萬 → 400,000 − 80,000 = 320,000",
+          abs(bt.dividend_tax(2_000_000, 0.20) - 320_000) < 1e-6)
+    check("不計稅時稅額為 0", bt.dividend_tax(100_000, None) == 0)
+
+    # ---- 54C：只有股利所得要扣二代健保，門檻也只看 54C 的金額 ----
+    r6 = bt.simulate_history(flat, one_div, flat.index[0], lump=300_000, div54_ratio=0.5, **zero_cost)
+    check("配息 30,000、54C 只佔一半（15,000）未達 2 萬門檻：不扣二代健保", r6["nhi"] == 0, f"{r6['nhi']}")
+    r7 = bt.simulate_history(flat, one_div, flat.index[0], lump=600_000, div54_ratio=0.5, **zero_cost)
+    check("配息 60,000、54C 30,000 達門檻：只扣 54C 的 2.11% = 633", abs(r7["nhi"] - 633) < 1e-6, f"{r7['nhi']}")
+
+    # ---- 除息日當天才買的股數領不到配息 ----
+    month_days = pd.bdate_range("2021-01-01", "2021-03-31")
+    flat2 = pd.Series(10.0, index=month_days)
+    feb_first = next(d for d in month_days if d.month == 2)
+    r8 = bt.simulate_history(flat2, [(feb_first, 1.0)], month_days[0], monthly=1000, **zero_cost)
+    check("2 月第一個交易日除息、同一天定期定額：只有 1 月買的 100 股領配息（100 元，不是 200）",
+          abs(r8["gross_dividends"] - 100) < 1e-6, f"{r8['gross_dividends']}")
+
+    # ---- 股利所得稅隔年 5 月結算 ----
+    two_years = pd.Series(10.0, index=pd.bdate_range("2021-01-04", "2022-12-30"))
+    div_2021 = [(T("2021-07-01"), 1.0)]
+    r9 = bt.simulate_history(two_years, div_2021, two_years.index[0], lump=1_000_000, reinvest=False,
+                             tax_bracket=0.40, **zero_cost)
+    expect_tax = bt.dividend_tax(100_000, 0.40)
+    before_may = r9["daily"].loc["2022-04-29", "value"]
+    after_may = r9["daily"].loc["2022-05-02", "value"]
+    check("2021 年的股利稅在 2022 年 5 月結算，結算前已預先扣除（資產不會在 5 月突然掉一截）",
+          abs(r9["tax"] - expect_tax) < 1e-6 and abs(before_may - after_may) < 1e-6,
+          f"稅 {r9['tax']:,.0f}／4/29 {before_may:,.0f}／5/2 {after_may:,.0f}")
+
+    # ---- 期末全部賣出的成本 ----
+    r10 = bt.simulate_history(flat, [], flat.index[0], lump=1_000_000, sell_cost_rate=0.002425, **zero_cost)
+    check("全部賣出後實拿 = 市值 × (1 − 0.2425%)",
+          abs(r10["final_after_sell"] - 1_000_000 * (1 - 0.002425)) < 1e-6, f"{r10['final_after_sell']:,.2f}")
+
+    # ---- 循環區塊抽樣：每段是連續 12 個月，抽到尾端接回開頭 ----
+    idx = bt.block_indices(30, 200, 36, np.random.default_rng(1), block=12)
+    blocks = idx.reshape(200, 3, 12)
+    consecutive = ((np.diff(blocks, axis=2) % 30) == 1).all()
+    counts = np.bincount(idx.ravel(), minlength=30)
+    check("區塊抽樣：每 12 個月是連續的（尾端接回開頭）", bool(consecutive) and idx.shape == (200, 36))
+    check("循環抽樣：每個月份被抽到的次數差不多（最後幾個月不會偏少）",
+          counts.min() > 0.7 * counts.mean(), f"最少 {counts.min()}／平均 {counts.mean():.0f}")
 
     comp = pd.DataFrame({"price_ret": [0.01] * 24, "div_yield": [0.0] * 24},
                         index=pd.date_range("2020-01-31", periods=24, freq="30D"))
@@ -518,6 +581,16 @@ try:
     mine, yahoo = bt.annualized(tri.iloc[0], tri.iloc[-1], span), bt.annualized(a.iloc[0], a.iloc[-1], span)
     check("0050 近 10 年含息年化報酬，與 Yahoo 還原股價相差 0.5% 以內",
           abs(mine - yahoo) < 0.005, f"自己算 {mine:.2%} / Yahoo {yahoo:.2%}")
+    # 回測函式本身也要對答案：不扣任何費用、配息當天再投入時，單筆投入的結果必須等於含息指數。
+    # （曾經漏了這項檢查：起始日以前的配息被算進第一天，最後資產高估約 20% 卻沒被發現。）
+    for code, s in (("0050", s50), ("0056", s56)):
+        rr = bt.simulate_history(s["prices"], s["dividends"], start10, lump=1_000_000, reinvest=True,
+                                 fee_rate=0.0, nhi_rate=0.0, pay_lag_days=0)
+        pp = s["prices"][s["prices"].index >= rr["start"]]
+        tri_c = bt.total_return_index(pp, s["dividends"])
+        expect_final = 1_000_000 * tri_c.iloc[-1] / tri_c.iloc[0]
+        check(f"{code} 回測（不扣費用）＝ 含息指數，誤差 0.01% 以內",
+              abs(rr["final"] / expect_final - 1) < 1e-4, f"回測 {rr['final']:,.0f}／含息指數 {expect_final:,.0f}")
 
     at = new_app()
     login(at, "amy", "0000")
@@ -541,6 +614,44 @@ try:
     notes = " ".join(m for m in md(at) if "一般情況最多" in m)
     check("自動寫出重點：一般情況最多、最兩極、最穩",
           "一般情況最多" in notes and "結果最兩極" in notes and "最穩" in notes, notes[:80])
+    check("推估提醒歷史從 2009 年開始、不含 2008 年金融海嘯",
+          any("不包含 2008 年金融海嘯" in i.value for i in at.info))
+    hist_t = tables[0]
+    check("回測表有「全部賣出後實拿」與「股利所得稅」欄",
+          {"全部賣出後實拿", "股利所得稅"} <= set(hist_t.columns), str(list(hist_t.columns)))
+
+    def future_mid(row=0):
+        t = [getattr(f.value, "data", f.value) for f in at.dataframe][1]
+        return float(str(t.iloc[row]["一般（中位數）"]).replace(",", ""))
+
+    mid_nominal = future_mid()
+    at.checkbox(key="lt_real").check()
+    at.run()
+    mid_real = future_mid()
+    check("勾選換算成今天的購買力：10 年、通膨 2% → 中位數 ÷ 1.02^10",
+          abs(mid_real - mid_nominal / 1.02 ** 10) < 2, f"{mid_nominal:,.0f} → {mid_real:,.0f}")
+    at.checkbox(key="lt_real").uncheck()
+    at.run()
+
+    def hist_tax(row):
+        t = [getattr(f.value, "data", f.value) for f in at.dataframe][0]
+        return str(t.iloc[row]["股利所得稅"])
+
+    at.selectbox(key="lt_tax").select("5%")
+    at.run()
+    check("級距 5%：股利所得稅顯示為退稅", hist_tax(1).startswith("退"), hist_tax(1))
+    at.selectbox(key="lt_tax").select("40%")
+    at.run()
+    tax_full = float(hist_tax(1).replace(",", ""))
+    at.number_input(key="lt_54c_0056").set_value(50)
+    at.run()
+    tax_half = float(hist_tax(1).replace(",", ""))
+    check("0056 的 54C 改成 50%，股利所得稅大約減半",
+          0.4 < tax_half / tax_full < 0.6 and not at.exception, f"{tax_full:,.0f} → {tax_half:,.0f}")
+    at.number_input(key="lt_54c_0056").set_value(100)
+    at.selectbox(key="lt_tax").select("不計稅")
+    at.run()
+
     pages_mod = sys.modules["pages"]
     check("賠錢機率：0 → 寫明都沒賠；0.3% → 不到 1%；12% → 12%",
           pages_mod._lose_text(0).startswith("0%") and pages_mod._lose_text(0.003) == "不到 1%"
