@@ -2353,8 +2353,9 @@ def page_longterm():
                                          fillcolor=_hex_to_rgba(color, 0.15), showlegend=False, hoverinfo="skip"))
                 fig.add_trace(go.Scatter(x=x_years, y=paths[50], name=f"{names[code]}（中位數）",
                                          line=dict(color=color, width=2)))
-            fig.update_layout(height=420, xaxis_title="第幾年", yaxis_title=f"總資產（元）{unit}",
-                              legend=dict(orientation="h", y=-0.15, traceorder="normal"),
+            fig.update_layout(height=440, xaxis_title="", yaxis_title=f"總資產（元）{unit}",
+                              xaxis=dict(ticksuffix=" 年"),
+                              legend=dict(orientation="h", y=-0.12, yanchor="top", traceorder="normal"),
                               hovermode="x unified")
             st.plotly_chart(common.style_plotly(fig), width="stretch", theme=None, key="lt_future_chart")
             st.caption("※ 線條為中位數，色帶為悲觀（後 10%）到樂觀（前 10%）的範圍。")
