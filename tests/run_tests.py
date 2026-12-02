@@ -457,6 +457,71 @@ try:
           and not at.exception, f"{at.session_state['page']} {at.session_state['etf_symbol_input']} / {first}")
 
     # ================================================================
+    section("存股目標計算機：計算（答案已知）")
+    cm = sys.modules["common"]
+    check("月配、每月 1 萬：每次 1 萬未達 2 萬門檻，一年只需 12 萬（不扣健保）",
+          abs(cm.goal_annual_gross(10_000, 12) - 120_000) < 1e-6)
+    check("季配、每月 2 萬：每次 6 萬要扣健保，一年需 240,000 ÷ 0.9789",
+          abs(cm.goal_annual_gross(20_000, 4) - 240_000 / (1 - 0.0211)) < 1e-6)
+    check("月配每股一年 1.2 元、每月 1 萬 → 剛好 100,000 股（10 張）",
+          cm.shares_for_goal(10_000, 1.2, 12) == 100_000)
+    sh = cm.shares_for_goal(20_000, 2.0, 4)
+    check("季配每股一年 2 元、每月 2 萬 → 122,587 股，扣健保後每次 ≥ 6 萬、少一股就不夠",
+          sh == 122_587 and sh * 0.5 * (1 - 0.0211) >= 60_000 > (sh - 1) * 0.5 * (1 - 0.0211), str(sh))
+    check("張數顯示：12345 → 12 張 345 股、3000 → 3 張、500 → 500 股",
+          (cm.lots_text(12345), cm.lots_text(3000), cm.lots_text(500)) == ("12 張 345 股", "3 張", "500 股"))
+    # 股價 10、一年配 1 元（月配）、每月存 1 萬、目標月領 1,000 → 需要 12,000 股
+    # 不再投入：每月買 10,000 ÷ (10 × 1.001425) = 998.58 股 → 第 13 個月才超過 12,000 股
+    r = cm.months_to_goal(10, 1.0, 12, 10_000, 0, 1_000, reinvest=False)
+    check("不再投入：第 13 個月達標、投入本金 13 萬", r["months"] == 13 and r["invested"] == 130_000, str(r["months"]))
+    r2 = cm.months_to_goal(10, 1.0, 12, 10_000, 0, 1_000, reinvest=True)
+    check("配息再投入會比較快（12 個月）", r2["months"] == 12, str(r2["months"]))
+    check("達標當月的每月平均股息 ≥ 目標，前一個月 < 目標",
+          r2["income"][-1] >= 1_000 > r2["income"][-2])
+    r3 = cm.months_to_goal(10, 1.0, 12, 0, 200_000, 1_000)
+    check("本金已經夠：0 個月", r3["months"] == 0)
+    r4 = cm.months_to_goal(10, 1.0, 12, 0, 0, 1_000, max_months=24)
+    check("沒投入也沒本金：達不到（None）", r4["months"] is None)
+
+    section("存股目標計算機：畫面")
+    at = new_app()       # 舊版 Streamlit 的 AppTest 沿用上一頁的元件狀態換頁會出錯，開新的
+    login(at, "amy", "0000")
+    goto(at, "home")
+    check("工具箱有「進入存股目標計算機」", "進入存股目標計算機" in [b.label for b in at.button])
+    next(b for b in at.button if b.label == "進入存股目標計算機").click()
+    at.run()
+    check("點進去是存股目標頁", at.session_state["page"] == "dividend_goal" and not at.exception, errors(at))
+
+    def goal_table():
+        value = next(f.value for f in at.dataframe)
+        return getattr(value, "data", value)
+
+    t = goal_table()
+    check("預設 3 檔都算得出來", len(t) == 3, str(list(t["標的"])))
+    check("有一句結論（最省的是…）", any("最省的是" in s.value for s in at.success))
+    row = t.iloc[0]
+    info = d.get_safe_data_etf("0056")
+    dps = d.annualize(info["raw_divs"], info["multiplier"])
+    want = cm.shares_for_goal(20_000, dps, info["multiplier"])
+    check("0056 需要的股數、金額與直接計算一致",
+          row["需要買"] == cm.lots_text(want) and abs(row["需要投入(元)"] - want * info["price"] * 1.001425) < 1,
+          f"{row['需要買']} / {cm.lots_text(want)}")
+    at.text_input(key="goal_codes").input("0056, 9999X")
+    at.run()
+    check("查不到的代號會提示並略過", any("9999X" in w.value for w in at.warning) and len(goal_table()) == 1)
+    at.text_input(key="goal_codes").input("0056, 00878, 00919")
+    at.radio(key="goal_mode").set_value(sys.modules["pages"].GOAL_MODES[1])
+    at.run()
+    t = goal_table()
+    check("切到「每月存」：3 列、有需要多久、有圖", len(t) == 3 and "需要多久" in t.columns
+          and len(at.get("plotly_chart")) == 1 and not at.exception, errors(at))
+    check("每月存 1 萬、月領 2 萬：每檔都在 50 年內達標", all("達不到" not in s for s in t["需要多久"]),
+          str(list(t["需要多久"])))
+    at.number_input(key="goal_monthly").set_value(0)
+    at.run()
+    check("每月 0 元、沒有本金：顯示達不到", any("達不到目標" in w.value for w in at.warning) and not at.exception)
+
+    # ================================================================
     section("主題（深色／淺色）")
     import plotly.express as px
 

@@ -6,12 +6,14 @@
 import base64
 import json
 import math
+import re
 from bisect import bisect_left
 from datetime import datetime
 from urllib.parse import quote_plus
 
 import pandas as pd
 import plotly.express as px
+import plotly.graph_objects as go
 import streamlit as st
 
 import common
@@ -20,7 +22,7 @@ from common import (
     DIV_CREDIT_CAP, DIV_CREDIT_RATE, DIV_PAY_LAG_DAYS, DIV_SEPARATE_RATE,
     FEE_RATE, NHI_RATE, NHI_THRESHOLD, TAX_CONFIG,
     HTTP_TIMEOUT, YIELD_CHEAP, YIELD_FAIR, back_button, bottom_columns, go_to,
-    greeting,
+    greeting, shares_for_goal,
     label_spacer, lookup_bracket, preschool_amount, toggle_theme, tw_tz,
 )
 from data_api import (
@@ -264,7 +266,8 @@ def render():
 def render_sidebar(page):
     (SECONDARY_BG, TEXT_COLOR, BORDER_COLOR, TRACK_COLOR,
      UP_COLOR, DOWN_COLOR, WARN_COLOR, ACCENT_COLOR) = _colors()
-    TOOLBOX_PAGES = {"home", "stock_query", "etf_query", "pk_tool", "portfolio", "market_index", "etf_rank"}
+    TOOLBOX_PAGES = {"home", "stock_query", "etf_query", "pk_tool", "portfolio", "market_index", "etf_rank",
+                     "dividend_goal"}
     with st.sidebar:
         st.write(f"👤 當前使用者: **{st.session_state.current_user}**")
 
@@ -420,6 +423,7 @@ def page_home():
         ("💼 我的資產", "個人投資組合", "進入我的資產", "portfolio"),
         ("🌐 大盤指數", "市場整體趨勢與氣氛", "進入大盤指數", "market_index"),
         ("💹 殖利率排行", "全部 ETF 殖利率排名", "進入殖利率排行", "etf_rank"),
+        ("🎯 存股目標", "月領多少要買幾張、存幾年", "進入存股目標計算機", "dividend_goal"),
     ]
 
     # 每列 3 張卡片：6 張擠在一列會太窄
@@ -2017,6 +2021,190 @@ def page_etf_rank():
         )
 
 
+# ------------------------------------------------------------------
+# 存股目標計算機
+# ------------------------------------------------------------------
+GOAL_MODES = ["要買多少，才能每月領到目標", "每月存一筆錢，幾年後能達到目標"]
+GOAL_MAX_CODES = 5
+GOAL_MAX_YEARS = 50
+
+
+def _goal_codes(text):
+    """把輸入的代號整理成不重複的清單，最多 GOAL_MAX_CODES 檔。"""
+    codes = []
+    for part in re.split(r"[,\s、，]+", text or ""):
+        code = clean_code(part.strip().upper())
+        if code and code not in codes:
+            codes.append(code)
+    return codes[:GOAL_MAX_CODES]
+
+
+def _years_text(months):
+    years, rest = divmod(int(months), 12)
+    if years and rest:
+        return f"{years} 年 {rest} 個月"
+    if years:
+        return f"{years} 年"
+    return f"{rest} 個月"
+
+
+def page_dividend_goal():
+    (SECONDARY_BG, TEXT_COLOR, BORDER_COLOR, TRACK_COLOR,
+     UP_COLOR, DOWN_COLOR, WARN_COLOR, ACCENT_COLOR) = _colors()
+    back_button()
+    st.title("存股目標計算機")
+    st.caption("用目前的股價與配息，算出「想每月領多少股息」要買多少、或要存幾年。")
+
+    codes_text = st.text_input(
+        f"要比較的標的（用逗號分隔，最多 {GOAL_MAX_CODES} 檔，股票或 ETF 都可以）",
+        value="0056, 00878, 00919", key="goal_codes",
+    )
+    mode = st.radio("想算什麼", GOAL_MODES, horizontal=True, key="goal_mode")
+
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        target = st.number_input("目標：每月平均領到（元）", min_value=1_000, value=20_000,
+                                 step=1_000, key="goal_target",
+                                 help="一年領到的股息 ÷ 12，已扣二代健保。")
+    if mode == GOAL_MODES[1]:
+        with c2:
+            monthly = st.number_input("每月投入（元）", min_value=0, value=10_000, step=1_000,
+                                      key="goal_monthly")
+        with c3:
+            initial = st.number_input("一開始已有的本金（元）", min_value=0, value=0, step=10_000,
+                                      key="goal_initial")
+        reinvest = st.checkbox("領到的股息全部再買回去（複利）", value=True, key="goal_reinvest")
+
+    codes = _goal_codes(codes_text)
+    if not codes:
+        st.info("請輸入至少一個代號，例如 0056。")
+        return
+
+    with st.spinner("查詢股價與配息中..."):
+        data = fetch_many(codes, get_safe_data_etf)
+
+    items, problems = [], []
+    for code in codes:
+        d = data.get(code) or {}
+        if not d.get("success"):
+            problems.append(f"{code}（查不到報價）")
+            continue
+        times = d["multiplier"]
+        annual_dps = annualize(d["raw_divs"], times)
+        if annual_dps <= 0:
+            problems.append(f"{code}（近期沒有配息）")
+            continue
+        name = d["name"] if d["name"] and d["name"] != code else ""
+        items.append({
+            "code": code, "name": name, "label": f"{code} {name}".strip(), "price": d["price"], "times": times,
+            "freq": f"{d['freq_label']}配", "dps": annual_dps,
+        })
+    if problems:
+        st.warning("以下標的無法計算，已略過：" + "、".join(problems))
+    if not items:
+        return
+
+    rows = []
+    if mode == GOAL_MODES[0]:
+        for it in items:
+            shares = shares_for_goal(target, it["dps"], it["times"])
+            cost = shares * it["price"] * (1 + FEE_RATE)
+            rows.append({
+                "標的": it["label"],
+                "股價": it["price"],
+                "一年配息(每股)": it["dps"],
+                "殖利率": it["dps"] / it["price"] * 100,
+                "配息頻率": it["freq"],
+                "需要買": common.lots_text(shares),
+                "需要投入(元)": cost,
+                "每次約領到(元)": shares * it["dps"] / it["times"],
+            })
+        best = min(rows, key=lambda r: r["需要投入(元)"])
+        st.success(
+            f"想每月平均領 **{target:,.0f}** 元，以目前的股價與配息，"
+            f"最省的是 **{best['標的']}**：買 {best['需要買']}，約需投入 **{best['需要投入(元)']:,.0f}** 元。"
+        )
+        styled = pd.DataFrame(rows).style.format({
+            "股價": "{:,.2f}", "一年配息(每股)": "{:.3f}", "殖利率": "{:.2f}%",
+            "需要投入(元)": "{:,.0f}", "每次約領到(元)": "{:,.0f}",
+        })
+        st.dataframe(styled, hide_index=True, width="stretch", column_config={
+            "一年配息(每股)": st.column_config.Column(help="依配息頻率推估的一年配息，算法與「ETF 分析」頁相同。"),
+            "需要投入(元)": st.column_config.Column(help="股數 × 股價，含買進手續費 0.1425%。"),
+            "每次約領到(元)": st.column_config.Column(
+                help="扣二代健保前。單次達 2 萬元會扣 2.11%，需要的股數已經多算補回。"),
+        })
+    else:
+        max_months = GOAL_MAX_YEARS * 12
+        results = {}
+        for it in items:
+            r = common.months_to_goal(it["price"], it["dps"], it["times"], monthly, initial, target,
+                                      reinvest=reinvest, max_months=max_months)
+            results[it["code"]] = r
+            ok = r["months"] is not None
+            rows.append({
+                "標的": it["label"],
+                "殖利率": it["dps"] / it["price"] * 100,
+                "配息頻率": it["freq"],
+                "需要多久": _years_text(r["months"]) if ok else f"{GOAL_MAX_YEARS} 年內達不到",
+                "累計投入本金(元)": r["invested"] if ok else -1,
+                "到時持有": common.lots_text(r["shares"]) if ok else "—",
+                "_m": r["months"] if ok else None,
+            })
+        reached = [r for r in rows if r["_m"] is not None]
+        if reached:
+            best = min(reached, key=lambda r: r["_m"])
+            st.success(
+                f"每月投入 **{monthly:,.0f}** 元，最快達到「每月平均領 {target:,.0f} 元」的是 "
+                f"**{best['標的']}**：約 **{best['需要多久']}**，累計投入本金 {best['累計投入本金(元)']:,.0f} 元。"
+            )
+        else:
+            st.warning(f"以目前的設定，{GOAL_MAX_YEARS} 年內都達不到目標。可以提高每月投入，或降低目標。")
+        styled = pd.DataFrame(rows).drop(columns="_m").style.format({
+            "殖利率": "{:.2f}%",
+            "累計投入本金(元)": lambda v: "—" if v < 0 else f"{v:,.0f}",
+        })
+        st.dataframe(styled, hide_index=True, width="stretch", column_config={
+            "累計投入本金(元)": st.column_config.Column(help="自己拿出來的錢，不含股息再買回的部分。"),
+            "到時持有": st.column_config.Column(help="可以買零股，所以不一定是整張。"),
+        })
+
+        # 每月平均可領股息的成長曲線；畫到最慢達標的那一檔為止
+        fig = go.Figure()
+        colors = px.colors.qualitative.Plotly
+        span = max([r["_m"] for r in reached], default=max_months) or 12
+        for i, it in enumerate(items):
+            income = results[it["code"]]["income"][: span + 1]
+            fig.add_trace(go.Scatter(
+                x=[m / 12 for m in range(len(income))], y=income, name=it["label"],
+                line=dict(color=colors[i % len(colors)], width=2),
+                hovertemplate="%{x:.1f} 年：每月約 %{y:,.0f} 元<extra></extra>",
+            ))
+        fig.add_hline(y=target, line=dict(color=TEXT_COLOR, dash="dot", width=1),
+                      annotation_text=f"目標 {target:,.0f}", annotation_position="top left")
+        fig.update_layout(
+            height=400, xaxis_title="", yaxis_title="每月平均可領股息（元）",
+            xaxis=dict(ticksuffix=" 年"),
+            legend=dict(orientation="h", y=-0.12, yanchor="top"),
+            hovermode="x unified",
+        )
+        st.plotly_chart(common.style_plotly(fig), width="stretch", theme=None, key="goal_chart")
+
+    with st.expander("計算方式與注意事項"):
+        st.markdown(
+            """
+- **假設股價和配息都維持現在的水準**，不考慮漲跌、配息增減與通膨。實際結果一定會有落差，請當成「大概的量級」參考。
+- **一年配息**依配息頻率推估，算法與「ETF 分析」頁相同：年配取最新一次、半年配取最近 2 次、季配取最近 4 次加總，月配以最近 4 次平均 × 12。
+- **每月平均領到** ＝ 一年領到的股息 ÷ 12。季配、年配實際上是幾個月領一次。
+- **二代健保**：單次配息達 2 萬元會扣 2.11%，計算時已經扣掉（需要的股數會多算一點補回來）。
+- **沒有扣股利所得稅**：要繳多少看個人的所得級距，可以到「稅務計算」試算。
+- 投入金額含買進手續費 0.1425%；可以買零股。
+- 「每月存」的算法：每月初投入；配息在每一期結束時發放，勾選複利時全部買回。
+- **殖利率高不代表比較好**：配息可能來自資本利得或收益平準金，股價下跌也會讓殖利率變高。
+            """
+        )
+
+
 def page_not_found():
     (SECONDARY_BG, TEXT_COLOR, BORDER_COLOR, TRACK_COLOR,
      UP_COLOR, DOWN_COLOR, WARN_COLOR, ACCENT_COLOR) = _colors()
@@ -2036,5 +2224,6 @@ PAGES = {
     "portfolio": page_portfolio,
     "market_index": page_market_index,
     "etf_rank": page_etf_rank,
+    "dividend_goal": page_dividend_goal,
     "tax_calc": page_tax_calc,
 }

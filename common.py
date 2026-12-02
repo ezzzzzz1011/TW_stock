@@ -3,6 +3,7 @@
 這個檔案必須最先被 import（st.set_page_config 要在所有 Streamlit 指令之前執行）。
 """
 
+import math
 from datetime import datetime
 
 import streamlit as st
@@ -23,7 +24,7 @@ def setup_page():
 tw_tz = pytz.timezone("Asia/Taipei")
 
 # 版本標記：顯示在側邊欄「資料來源診斷」裡，用來確認雲端跑的是哪一版程式
-APP_VERSION = "2026-12-02 / remove-longterm-v41"
+APP_VERSION = "2026-12-02 / dividend-goal-v42"
 
 FEE_RATE = 0.001425          # 券商手續費率
 NHI_RATE = 0.0211            # 二代健保補充保費費率
@@ -118,6 +119,69 @@ def preschool_amount(count, cfg):
     if count <= 0:
         return 0
     return cfg["preschool_first"] + (count - 1) * cfg["preschool_rest"]
+
+
+# ---------- 存股目標計算機（純計算，假設股價與配息維持現在的水準） ----------
+def goal_annual_gross(target_monthly, times_per_year):
+    """
+    想要「每月平均實拿 target_monthly 元」時，一年要領到的配息（扣二代健保前）。
+    每次配息 = 一年的量 ÷ 配息次數；單次達 2 萬元會扣 2.11% 二代健保，所以要多領一點補回來。
+    """
+    per_payment = target_monthly * 12 / times_per_year
+    if per_payment >= NHI_THRESHOLD:
+        per_payment /= 1 - NHI_RATE
+    return per_payment * times_per_year
+
+
+def shares_for_goal(target_monthly, annual_dps, times_per_year):
+    """要達到目標需要的股數（無條件進位到整股）。"""
+    need = goal_annual_gross(target_monthly, times_per_year) / annual_dps
+    return math.ceil(need - 1e-9)
+
+
+def lots_text(shares):
+    """12345 股 → 「12 張 345 股」。"""
+    lots, odd = divmod(int(shares), 1000)
+    if lots and odd:
+        return f"{lots:,} 張 {odd} 股"
+    if lots:
+        return f"{lots:,} 張"
+    return f"{odd} 股"
+
+
+def months_to_goal(price, annual_dps, times_per_year, monthly, initial, target_monthly,
+                   reinvest=True, max_months=600):
+    """
+    每月初投入 monthly 元（可買零股），配息在每期期末發放並扣二代健保；reinvest 時配息全部買回。
+    回傳 {months（達不到為 None）, invested, shares, income}，
+    income 是每個月底「以當時股數計算的每月平均配息（扣健保後）」，畫圖用。
+    """
+    cost = price * (1 + FEE_RATE)
+    interval = 12 // times_per_year
+    goal_shares = goal_annual_gross(target_monthly, times_per_year) / annual_dps
+
+    def monthly_income(shares):
+        per = shares * annual_dps / times_per_year
+        net = per * (1 - NHI_RATE) if per >= NHI_THRESHOLD else per
+        return net * times_per_year / 12
+
+    shares = initial / cost
+    invested = float(initial)
+    income = [monthly_income(shares)]
+    if shares >= goal_shares - 1e-9:
+        return {"months": 0, "invested": invested, "shares": shares, "income": income}
+    for m in range(1, max_months + 1):
+        shares += monthly / cost
+        invested += monthly
+        if m % interval == 0:
+            per = shares * annual_dps / times_per_year
+            net = per * (1 - NHI_RATE) if per >= NHI_THRESHOLD else per
+            if reinvest:
+                shares += net / cost
+        income.append(monthly_income(shares))
+        if shares >= goal_shares - 1e-9:
+            return {"months": m, "invested": invested, "shares": shares, "income": income}
+    return {"months": None, "invested": invested, "shares": shares, "income": income}
 
 DEFAULT_PORTFOLIO_ROWS = 20
 COLUMNS_ORDER = ["代碼", "名稱", "張數", "戰略屬性"]
@@ -392,6 +456,11 @@ def inject_css(hide_stale=False):
         [data-testid="stSelectbox"] [data-baseweb="select"] svg {{
             fill: {TEXT_COLOR} !important;
             color: {TEXT_COLOR} !important;
+        }}
+        /* 單選圓圈：沒選中的那顆內建是深色實心，淺色模式會看起來像兩個都選了 */
+        [data-testid="stRadioOption"]:not(:has(input:checked)) > div > div:first-child {{
+            background-color: {APP_BG} !important;
+            border-color: {BORDER_STRONG} !important;
         }}
         /* 展開後的選項清單（新版是 stSelectboxVirtualDropdown，舊版是 popover/listbox） */
         [data-testid="stSelectboxVirtualDropdown"],
