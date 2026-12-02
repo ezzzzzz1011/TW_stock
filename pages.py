@@ -2160,7 +2160,24 @@ def page_longterm():
                     "二代健保扣款": _money(r["nhi"]),
                     "含息最大跌幅": f"{bt.max_drawdown(tri):.1%}",
                 })
-            st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+            st.dataframe(
+                pd.DataFrame(rows), hide_index=True, width="stretch",
+                column_config={
+                    "投入本金": st.column_config.TextColumn(help="這段期間總共投入的錢（單筆＋每月定期定額）。"),
+                    "最後資產": st.column_config.TextColumn(
+                        help="期末持股市值，加上已除息但還沒入帳的配息；選擇配息領出時，也包含領出的現金。"),
+                    "總報酬率": st.column_config.TextColumn(help="（最後資產 ÷ 投入本金）− 1。"),
+                    "年化報酬（你的投入方式）": st.column_config.TextColumn(
+                        help="把報酬換算成「平均每年賺幾 %」，並考慮每筆錢投入的時間（越晚投入的錢，滾的時間越短）。"),
+                    "含息年化報酬（標的本身）": st.column_config.TextColumn(
+                        help="這檔標的本身的表現：股價漲跌加上配息再投入，平均每年幾 %。不受你怎麼投入影響，適合直接比較標的。"),
+                    "實領配息合計": st.column_config.TextColumn(help="這段期間領到的配息，已扣二代健保與你設定的股利稅負。"),
+                    "二代健保扣款": st.column_config.TextColumn(
+                        help="單次配息達 2 萬元，就會被扣 2.11% 補充保費。高股息配得多，通常扣得也多。"),
+                    "含息最大跌幅": st.column_config.TextColumn(
+                        help="這段期間從最高點跌到最低點，最多跌了幾 %。數字越接近 0，過程越平穩；可以想成「最慘的時候會看到多少帳面虧損」。"),
+                },
+            )
             if not reinvest:
                 st.caption("※ 配息領出時，「最後資產」包含累積領出的配息現金（沒有再投入、也不計利息）。")
             st.caption(
@@ -2185,6 +2202,13 @@ def page_longterm():
                 st.warning(
                     f"共同歷史只有 {months} 個月（受限於 {names[youngest]}），樣本太少，推估結果參考性較低。"
                 )
+            elif months < 120:
+                # 不到 10 年的歷史，可能只涵蓋某一段多頭或空頭，結果會偏向那段行情
+                st.info(
+                    f"共同歷史約 {months / 12:.1f} 年（受限於最晚上市的 {names[youngest]}），"
+                    f"只涵蓋 {p0:%Y} 年以後的行情；如果這段期間剛好是某類股的大漲或大跌，結果會偏向那段行情。"
+                    f"想看比較長期的推估，可以只比較上市較久的標的（例如 0050、0056，可用 2009 年起的資料）。"
+                )
 
             if len(codes) == 2:
                 a, b = codes
@@ -2201,19 +2225,66 @@ def page_longterm():
                     + "、".join(f"**{names[c]} {sim['win'][c]:.0%}**" for c in order)
                 )
 
-            rows = []
+            invested_total = sim["invested_total"]
+            rows, stats = [], {}
             for code in codes:
                 final = sim["results"][code]["final"]
                 q10, q50, q90 = np.percentile(final, [10, 50, 90])
+                lose = float(np.mean(final < invested_total))
+                stats[code] = (q10, q50, q90, lose)
                 rows.append({
                     "標的": names[code],
-                    "投入本金": _money(sim["invested_total"]),
+                    "投入本金": _money(invested_total),
                     "悲觀（後 10%）": _money(q10),
                     "一般（中位數）": _money(q50),
                     "樂觀（前 10%）": _money(q90),
-                    "賠錢的機率": f"{np.mean(final < sim['invested_total']):.0%}",
+                    "賠錢的機率": _lose_text(lose),
                 })
-            st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+            st.dataframe(
+                pd.DataFrame(rows), hide_index=True, width="stretch",
+                column_config={
+                    "悲觀（後 10%）": st.column_config.TextColumn(
+                        help="運氣比較差的情況：5,000 次裡只有 10% 比這個更差，90% 都比這個好。不是最差的情況。"),
+                    "一般（中位數）": st.column_config.TextColumn(
+                        help="最有代表性的結果：一半的情況比這個好、一半比這個差。不是平均值（平均會被少數特別好的結果拉高）。"),
+                    "樂觀（前 10%）": st.column_config.TextColumn(
+                        help="運氣比較好的情況：5,000 次裡只有 10% 比這個更好。"),
+                    "賠錢的機率": st.column_config.TextColumn(
+                        help="5,000 次裡，最後資產低於投入本金的比例。"),
+                },
+            )
+
+            # 用使用者自己的數字解釋怎麼看這張表
+            ex = codes[0]
+            q10, q50, q90, lose = stats[ex]
+            st.info(
+                f"**怎麼看這張表？** 把 5,000 次模擬的結果從低排到高，取其中三個位置。"
+                f"以 **{names[ex]}** 為例，{future_years} 年後：\n\n"
+                f"- **悲觀** {_money(q10)} 元：有 90% 的情況會比這個多，只有 10% 比這個少。\n"
+                f"- **一般** {_money(q50)} 元：剛好排在正中間，一半比較多、一半比較少。\n"
+                f"- **樂觀** {_money(q90)} 元：只有 10% 的情況會比這個多。\n\n"
+                f"也就是說，大約 **80% 的情況會落在 {_money(q10)} ～ {_money(q90)} 元之間**；"
+                f"最後低於投入本金 {_money(invested_total)} 元的機率是 {_lose_text(lose)}。"
+            )
+
+            # 自動寫出重點：誰中位數最高、誰結果最兩極、誰最穩
+            notes = []
+            best_mid = max(codes, key=lambda c: stats[c][1])
+            notes.append(f"**一般情況最多**：{names[best_mid]}（中位數 {_money(stats[best_mid][1])} 元）。")
+            spread = {c: stats[c][2] / stats[c][0] for c in codes if stats[c][0] > 0}
+            if len(spread) >= 2:
+                wild = max(spread, key=spread.get)
+                calm = min(spread, key=spread.get)
+                notes.append(
+                    f"**結果最兩極**：{names[wild]}，樂觀是悲觀的 {spread[wild]:.1f} 倍，"
+                    f"好的時候很好、差的時候也比較差。"
+                )
+                notes.append(
+                    f"**結果最集中（最穩）**：{names[calm]}，樂觀只是悲觀的 {spread[calm]:.1f} 倍。"
+                )
+            if len(codes) > 2:
+                notes.append("上方「成為資產最多的機率」＝ 5,000 次裡，這檔最後排第一名的次數比例，加起來是 100%。")
+            st.markdown("\n".join(f"- {n}" for n in notes))
 
             fig = go.Figure()
             x = list(range(1, future_years * 12 + 1))
@@ -2236,6 +2307,15 @@ def page_longterm():
                 "推估是用「過去的報酬」重新組合出來的可能情境，前提是未來的市場跟過去差不多，"
                 "並不是預測，也不保證未來的結果。"
             )
+
+
+def _lose_text(p):
+    """賠錢機率：四捨五入會把 0.3% 顯示成 0%，看起來像「不可能賠」，所以分開寫。"""
+    if p == 0:
+        return "0%（5,000 次都沒有賠錢）"
+    if p < 0.01:
+        return "不到 1%"
+    return f"{p:.0%}"
 
 
 def _hex_to_rgba(hex_color, alpha):

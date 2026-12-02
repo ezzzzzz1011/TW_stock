@@ -532,12 +532,36 @@ try:
     tables = [getattr(f.value, "data", f.value) for f in at.dataframe]
     check("回測表與推估表各 2 列", len(tables) == 2 and all(len(t) == 2 for t in tables),
           str([len(t) for t in tables]))
+    future_t = tables[1]
+    guide = next((i.value for i in at.info if "怎麼看這張表" in i.value), "")
+    first_row = future_t.iloc[0]
+    check("推估表下方有「怎麼看這張表」，舉例的數字跟表格第一列一致",
+          bool(guide) and first_row["悲觀（後 10%）"] in guide and first_row["一般（中位數）"] in guide
+          and first_row["樂觀（前 10%）"] in guide, guide[:80])
+    notes = " ".join(m for m in md(at) if "一般情況最多" in m)
+    check("自動寫出重點：一般情況最多、最兩極、最穩",
+          "一般情況最多" in notes and "結果最兩極" in notes and "最穩" in notes, notes[:80])
+    pages_mod = sys.modules["pages"]
+    check("賠錢機率：0 → 寫明都沒賠；0.3% → 不到 1%；12% → 12%",
+          pages_mod._lose_text(0).startswith("0%") and pages_mod._lose_text(0.003) == "不到 1%"
+          and pages_mod._lose_text(0.12) == "12%")
     at.text_input(key="lt_codes").input("0050, 0056, 006208")
     at.run()
     tables = [getattr(f.value, "data", f.value) for f in at.dataframe]
     check("改成 3 檔比較，表格變 3 列，推估改顯示各自成為最高的機率",
           not at.exception and all(len(t) == 3 for t in tables)
           and any("各自成為資產最多的機率" in s.value for s in at.success), errors(at))
+    at.text_input(key="lt_codes").input("0050, 00878")
+    at.run()
+    check("共同歷史不到 10 年時，提醒是哪一檔限制了期間、建議改比上市較久的",
+          any("受限於最晚上市" in i.value and "00878" in i.value for i in at.info),
+          next((i.value[:60] for i in at.info if "共同歷史" in i.value), "沒有出現"))
+    at.text_input(key="lt_codes").input("0050, 0056")
+    at.run()
+    check("0050、0056（2009 年起有資料）不會出現期間太短的提醒",
+          not any("受限於最晚上市" in i.value for i in at.info))
+    at.text_input(key="lt_codes").input("0050, 0056, 006208")
+    at.run()
     at.selectbox(key="lt_reinvest").select("配息領出（不再投入）")
     at.run()
     check("切換配息領出沒有錯誤，並說明最後資產含配息現金",
