@@ -24,7 +24,7 @@ def setup_page():
 tw_tz = pytz.timezone("Asia/Taipei")
 
 # 版本標記：顯示在側邊欄「資料來源診斷」裡，用來確認雲端跑的是哪一版程式
-APP_VERSION = "2026-12-02 / dividend-goal-v42"
+APP_VERSION = "2026-12-02 / dividend-goal-v43"
 
 FEE_RATE = 0.001425          # 券商手續費率
 NHI_RATE = 0.0211            # 二代健保補充保費費率
@@ -147,6 +147,14 @@ def lots_text(shares):
     if lots:
         return f"{lots:,} 張"
     return f"{odd} 股"
+
+
+def holding_income(shares, annual_dps, times_per_year):
+    """持有 shares 股時，(每次配息實拿, 一年實拿)；單次達 2 萬元扣 2.11% 二代健保。"""
+    per = shares * annual_dps / times_per_year if annual_dps > 0 else 0.0
+    if per >= NHI_THRESHOLD:
+        per *= 1 - NHI_RATE
+    return per, per * times_per_year
 
 
 def months_to_goal(price, annual_dps, times_per_year, monthly, initial, target_monthly,

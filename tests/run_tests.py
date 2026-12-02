@@ -482,6 +482,12 @@ try:
     check("本金已經夠：0 個月", r3["months"] == 0)
     r4 = cm.months_to_goal(10, 1.0, 12, 0, 0, 1_000, max_months=24)
     check("沒投入也沒本金：達不到（None）", r4["months"] is None)
+    check("持有 10,000 股、季配一年 2 元：每次 5,000 未達門檻，一年 20,000",
+          cm.holding_income(10_000, 2.0, 4) == (5_000, 20_000))
+    p, y = cm.holding_income(100_000, 2.0, 4)
+    check("持有 100,000 股、季配一年 2 元：每次 50,000 扣健保 → 48,945，一年 195,780",
+          abs(p - 48_945) < 1e-6 and abs(y - 195_780) < 1e-6, f"{p} {y}")
+    check("沒配息的股票：0 元", cm.holding_income(5_000, 0, 1) == (0, 0))
 
     section("存股目標計算機：畫面")
     at = new_app()       # 舊版 Streamlit 的 AppTest 沿用上一頁的元件狀態換頁會出錯，開新的
@@ -493,11 +499,25 @@ try:
     check("點進去是存股目標頁", at.session_state["page"] == "dividend_goal" and not at.exception, errors(at))
 
     def goal_table():
-        value = next(f.value for f in at.dataframe)
+        value = at.dataframe[-1].value      # 「手上有這些」模式的輸入表格也算 dataframe，結果表在最後
         return getattr(value, "data", value)
 
+    gm = sys.modules["pages"].GOAL_MODES
     t = goal_table()
-    check("預設 3 檔都算得出來", len(t) == 3, str(list(t["標的"])))
+    check("預設是「手上有這些」：0056、00878 各 10 張", len(t) == 2 and list(t["持有"]) == ["10 張", "10 張"]
+          and not at.exception, f"{list(t.columns)} {errors(at)}")
+    i56 = d.get_safe_data_etf("0056")
+    per, year = cm.holding_income(10_000, d.annualize(i56["raw_divs"], i56["multiplier"]), i56["multiplier"])
+    check("0056 10 張：每月平均與直接計算一致", abs(t.iloc[0]["每月平均(元)"] - year / 12) < 0.01,
+          f"{t.iloc[0]['每月平均(元)']:.0f} / {year / 12:.0f}")
+    total = t["每月平均(元)"].sum()
+    check("結論的每月合計 = 表格加總", any(f"{total:,.0f}" in s.value and "每月平均約可領" in s.value
+                                           for s in at.success), f"{total:,.0f}")
+
+    at.radio(key="goal_mode").set_value(gm[1])
+    at.run()
+    t = goal_table()
+    check("切到「要買多少」：預設 3 檔都算得出來", len(t) == 3, str(list(t["標的"])))
     check("有一句結論（最省的是…）", any("最省的是" in s.value for s in at.success))
     row = t.iloc[0]
     info = d.get_safe_data_etf("0056")
@@ -509,8 +529,11 @@ try:
     at.text_input(key="goal_codes").input("0056, 9999X")
     at.run()
     check("查不到的代號會提示並略過", any("9999X" in w.value for w in at.warning) and len(goal_table()) == 1)
+    at.text_input(key="goal_codes").input("0056, 00878, 00919, 0050, 2330, 2412")
+    at.run()
+    check("超過 5 檔也全部列出（不限檔數）", len(goal_table()) == 6, str(len(goal_table())))
     at.text_input(key="goal_codes").input("0056, 00878, 00919")
-    at.radio(key="goal_mode").set_value(sys.modules["pages"].GOAL_MODES[1])
+    at.radio(key="goal_mode").set_value(gm[2])
     at.run()
     t = goal_table()
     check("切到「每月存」：3 列、有需要多久、有圖", len(t) == 3 and "需要多久" in t.columns
